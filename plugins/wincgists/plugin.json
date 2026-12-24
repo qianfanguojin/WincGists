@@ -1,0 +1,73 @@
+{
+  "$schema": "https://winc.si/schema/plugin.schema.json",
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "qianfanguojin.wincgists",
+  "name": "WincGists",
+  "description": "在 Winc 侧栏中通过 GitHub 登录，浏览、搜索和编辑 GitHub Gist。",
+  "version": "0.2.0",
+  "winc": ">=0.3.1030",
+  "license": "MIT",
+  "permissions": [
+    {
+      "kind": "process",
+      "command": "python3"
+    },
+    {
+      "kind": "process",
+      "command": "python"
+    },
+    {
+      "kind": "file",
+      "scope": "all"
+    }
+  ],
+  "main": {
+    "command": {
+      "default": "python3 ${plugin:dir}/main.py",
+      "windows": "python ${plugin:dir}/main.py"
+    }
+  },
+  "contributes": {
+    "settings": [
+      {
+        "key": "githubToken",
+        "title": "GitHub Token",
+        "description": "备选的 Personal access token（需要 gist 权限）。已通过 GitHub 登录时可留空。",
+        "type": "secret"
+      },
+      {
+        "key": "apiBase",
+        "title": "GitHub API 地址",
+        "description": "GitHub REST API 的根地址，企业版可改为 https://HOSTNAME/api/v3。",
+        "type": "string",
+        "default": "https://api.github.com"
+      }
+    ],
+    "pages": [
+      {
+        "id": "wincgists",
+        "title": "WincGists",
+        "where": "sidebar"
+      }
+    ],
+    "buttons": [
+      {
+        "command": "page:qianfanguojin.wincgists.wincgists",
+        "where": "sidebar",
+        "title": "WincGists",
+        "icon": "winc:layers"
+      }
+    ],
+    "keybindings": [
+      {
+        "key": "ctrl+alt+g",
+        "command": "page:qianfanguojin.wincgists.wincgists"
+      },
+      {
+        "key": "ctrl+alt+shift+g",
+        "command": "main:qianfanguojin.wincgists.new"
+      }
+    ]
+  }
+}
