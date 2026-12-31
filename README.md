@@ -19,8 +19,8 @@ WincGists 是一个独立的 [Winc](https://github.com/DEEIX-AI/Winc) 插件，�
 
 - GitHub OAuth Device Flow 登录，支持 Personal Access Token 备选
 - 浏览、搜索自己的 Gist
-- 查看文件列表，在 Winc 编辑器中打开缓存副本并回写
-- 新建 Gist、添加/删除文件、Fork、删除 Gist
+- 查看文件列表，在 Winc 编辑器中打开缓存副本并回写；保存前检查远端是否已变化
+- 新建 Gist（公开，或 GitHub 的 Secret Gist：未列出、知晓链接者可访问）、添加/删除文件、Fork、删除 Gist
 - 复制当前 OAuth 授权码、复制文件 RAW 链接
 - 快速打开（`Ctrl+Alt+O`）、编辑器/选区右键命令和状态栏 Gist 状态
 - 支持 GitHub Enterprise 的 `apiBase`
@@ -38,14 +38,14 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 python scripts/package.py -o dist --verify
 ```
 
-当前离线结果：插件 **76 tests OK**，发布打包 **5 tests OK**，六个运行时包全部通过清单校验。
+当前离线结果：插件 **84 tests OK**，发布打包 **5 tests OK**，六个运行时包全部通过清单校验。
 
 ## 发布与安装
 
 WincGists 通过 GitHub Releases 分发预构建的纯 Python 运行时包，Winc 0.4.0 会根据当前平台下载并校验 `main.binaries` 后启动。运行时包不包含解释器，目标机器仍需 `python3` 或 `python` 3.10+。
 
 - 推送到 `main`、提交 PR 或手动触发时，CI 运行测试并校验清单；发布任务只在 `v*` 标签或手动触发时运行。
-- 推送与 `plugin.json` 版本一致的标签（如 `v0.3.1`）后，CI 从源码重建六个 `wincgists-<platform>-<arch>.zip`，校验后创建一个 GitHub Release，已存在的 Release 不会被覆盖。
+- 推送与 `plugin.json` 版本一致的标签（如 `v0.3.2`）后，CI 从源码重建六个 `wincgists-<platform>-<arch>.zip`，校验后创建一个 GitHub Release，已存在的 Release 不会被覆盖。
 - 修改源码或 `plugin.json` 后执行 `python scripts/package.py -o dist --update-manifest` 更新清单中的 URL、大小和 SHA-256；不要手工改摘要。
 - 本地就地调试前执行 `python scripts/package.py --extract plugins/wincgists/.winc-bin`；`.winc-bin/` 与 `dist/` 不入库。
 

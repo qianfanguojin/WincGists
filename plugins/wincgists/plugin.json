@@ -5,7 +5,7 @@
   "id": "qianfanguojin.wincgists",
   "name": "WincGists",
   "description": "在 Winc 侧栏中通过 GitHub 登录，浏览、搜索和编辑 GitHub Gist。",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "winc": ">=0.4.0",
   "license": "MIT",
   "categories": [
@@ -43,34 +43,34 @@
     ],
     "binaries": {
       "macos-arm64": {
-        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.1/wincgists-macos-arm64.zip",
-        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
-        "size": 93796
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.2/wincgists-macos-arm64.zip",
+        "sha256": "075e49d5068065c5ab8a3bebf0d25ea4e8f01d14f24d7b2efd32a2884a37dadd",
+        "size": 109769
       },
       "macos-x64": {
-        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.1/wincgists-macos-x64.zip",
-        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
-        "size": 93796
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.2/wincgists-macos-x64.zip",
+        "sha256": "075e49d5068065c5ab8a3bebf0d25ea4e8f01d14f24d7b2efd32a2884a37dadd",
+        "size": 109769
       },
       "linux-arm64": {
-        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.1/wincgists-linux-arm64.zip",
-        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
-        "size": 93796
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.2/wincgists-linux-arm64.zip",
+        "sha256": "075e49d5068065c5ab8a3bebf0d25ea4e8f01d14f24d7b2efd32a2884a37dadd",
+        "size": 109769
       },
       "linux-x64": {
-        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.1/wincgists-linux-x64.zip",
-        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
-        "size": 93796
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.2/wincgists-linux-x64.zip",
+        "sha256": "075e49d5068065c5ab8a3bebf0d25ea4e8f01d14f24d7b2efd32a2884a37dadd",
+        "size": 109769
       },
       "windows-arm64": {
-        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.1/wincgists-windows-arm64.zip",
-        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
-        "size": 93796
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.2/wincgists-windows-arm64.zip",
+        "sha256": "075e49d5068065c5ab8a3bebf0d25ea4e8f01d14f24d7b2efd32a2884a37dadd",
+        "size": 109769
       },
       "windows-x64": {
-        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.1/wincgists-windows-x64.zip",
-        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
-        "size": 93796
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.2/wincgists-windows-x64.zip",
+        "sha256": "075e49d5068065c5ab8a3bebf0d25ea4e8f01d14f24d7b2efd32a2884a37dadd",
+        "size": 109769
       }
     }
   },

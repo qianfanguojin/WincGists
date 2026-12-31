@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -41,11 +42,14 @@ from typing import Any
 
 PAGE_ID = "wincgists"
 PLUGIN_NAME = "WincGists"
+PLUGIN_VERSION = "0.3.2"
 TOKEN_KEY = "githubToken"
 API_BASE_KEY = "apiBase"
 DEFAULT_API_BASE = "https://api.github.com"
 REQUEST_TIMEOUT = 20.0
 MAX_GISTS = 100
+MAX_FILE_BYTES = 20 * 1024 * 1024
+CACHE_META_NAME = ".wincgists.json"
 UNSET = object()
 
 # Public OAuth App identifier (not a secret).  It can be overridden for a
@@ -170,6 +174,65 @@ def _decode_gist_file(gist_file: dict) -> bytes:
     if gist_file.get("encoding") == "base64":
         return base64.b64decode(content)
     return str(content).encode("utf-8")
+
+
+def file_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _truncated_gist_file(gist_file: dict, data: bytes) -> bool:
+    """True when ``data`` is not the complete file GitHub stores.
+
+    The REST API returns at most 1 MB of a Gist file and sets
+    ``truncated``.  A size mismatch is treated the same way, so a server
+    that omits the flag cannot make us write an incomplete file back.
+    """
+    if gist_file.get("truncated"):
+        return True
+    size = gist_file.get("size")
+    return isinstance(size, int) and size >= 0 and len(data) != size
+
+
+def _safe_authorization_url(url: Any) -> bool:
+    """Only allow a plain HTTPS URL to be handed to the OS/browser."""
+    if not isinstance(url, str) or not url or any(ord(ch) < 0x21 for ch in url):
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return False
+    return (parsed.scheme == "https" and bool(parsed.netloc)
+            and parsed.username is None and parsed.password is None)
+
+
+def fetch_full_gist_file(gist_file: dict, *, timeout: float = REQUEST_TIMEOUT) -> bytes | None:
+    """Fetch a Gist file that the API truncated, using its ``raw_url``.
+
+    ``raw_url`` is unauthenticated by design (secret Gists are unlisted,
+    not access-controlled), so no token leaves the API host.  Returns
+    ``None`` when the URL is missing/unsafe or the result does not match
+    the advertised size.
+    """
+    raw_url = gist_file.get("raw_url")
+    if not _safe_authorization_url(raw_url):
+        return None
+    req = urllib.request.Request(
+        raw_url,
+        headers={"Accept": "text/plain", "User-Agent": f"WincGists/{PLUGIN_VERSION}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read(MAX_FILE_BYTES + 1)
+    except (urllib.error.URLError, http.client.HTTPException,
+            TimeoutError, OSError, ValueError):
+        return None
+    if len(data) > MAX_FILE_BYTES:
+        return None
+    size = gist_file.get("size")
+    if isinstance(size, int) and size >= 0 and len(data) != size:
+        return None
+    return data
 
 
 def _first_line(text: str) -> str:
@@ -564,7 +627,8 @@ class TokenStore:
 
 
 def _oauth_token_record(payload: dict, *, now: int | None = None,
-                        previous: dict | None = None) -> dict:
+                        previous: dict | None = None,
+                        api_base: str | None = None) -> dict:
     """Turn a GitHub token response into the small record we persist."""
     if not isinstance(payload, dict) or not isinstance(payload.get("access_token"), str) \
             or not payload["access_token"]:
@@ -600,6 +664,13 @@ def _oauth_token_record(payload: dict, *, now: int | None = None,
     for key in ("expires_at", "refresh_expires_at"):
         if key not in record and isinstance(payload.get(key), (int, float)):
             record[key] = int(payload[key])
+    # Bind the credential to the server it was issued by.  Without this a
+    # user who changes ``apiBase`` would send api.github.com's token to the
+    # new host (and a malicious/compromised setting could exfiltrate it).
+    if isinstance(api_base, str) and api_base:
+        record["api_base"] = api_base
+    elif previous and isinstance(previous.get("api_base"), str):
+        record["api_base"] = previous["api_base"]
     return record
 
 
@@ -612,7 +683,7 @@ class GitHubOAuth:
         self.oauth_base = oauth_base.rstrip("/")
         self.api_base = api_base.rstrip("/")
         self.timeout = timeout
-        self._user_agent = "WincGists/0.2.0"
+        self._user_agent = f"WincGists/{PLUGIN_VERSION}"
 
     @staticmethod
     def _parse_body(raw: bytes) -> dict:
@@ -690,6 +761,8 @@ class GitHubOAuth:
         uri = payload.get("verification_uri") or payload.get("verification_uri_complete")
         if not all(isinstance(v, str) and v for v in (device_code, user_code, uri)):
             raise OAuthError("invalid_response", "GitHub 返回的设备授权信息不完整")
+        if not _safe_authorization_url(uri):
+            raise OAuthError("invalid_response", "GitHub 返回的授权地址不是有效的 HTTPS 地址")
         try:
             expires_in = max(1, int(payload.get("expires_in", 900)))
         except (TypeError, ValueError):
@@ -717,7 +790,7 @@ class GitHubOAuth:
             "device_code": device_code,
             "grant_type": DEVICE_GRANT_TYPE,
         })
-        return _oauth_token_record(payload)
+        return _oauth_token_record(payload, api_base=self.api_base)
 
     def refresh(self, refresh_token: str, previous: dict | None = None) -> dict:
         payload = self._token_request({
@@ -725,7 +798,7 @@ class GitHubOAuth:
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
         })
-        return _oauth_token_record(payload, previous=previous)
+        return _oauth_token_record(payload, previous=previous, api_base=self.api_base)
 
     def fetch_login(self, access_token: str) -> str:
         req = urllib.request.Request(
@@ -785,7 +858,7 @@ try {
     }
     if (-not $asTask) { exit 3 }
     $invoke = $asTask.MakeGenericMethod([bool])
-    $operation = $launcher::LaunchUriAsync([Uri]'__WINC_GISTS_URL__')
+    $operation = $launcher::LaunchUriAsync([Uri]$env:WINC_GISTS_OPEN_URL)
     $task = $invoke.Invoke($null, @($operation))
     if (-not $task.Wait(8000)) { exit 4 }
     if ($task.Result) { exit 0 } else { exit 5 }
@@ -812,13 +885,14 @@ def open_authorization_page(url: str) -> bool:
     exposes the WinRT projection.  On non-Windows systems return False and let
     the caller fall back to Winc's own ``winc/openUrl``.
     """
-    if os.name != "nt":
+    if os.name != "nt" or not _safe_authorization_url(url):
         return False
-    uri_literal = url.replace("'", "''")
-    script = _WINRT_OPEN_URI_PS.replace("__WINC_GISTS_URL__", uri_literal)
+    script = _WINRT_OPEN_URI_PS
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     system_root = os.environ.get("SystemRoot", r"C:\Windows")
     powershell = os.path.join(system_root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    env = dict(os.environ)
+    env["WINC_GISTS_OPEN_URL"] = url
     try:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         completed = subprocess.run(
@@ -827,7 +901,7 @@ def open_authorization_page(url: str) -> bool:
                 "-EncodedCommand", encoded,
             ],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=12, close_fds=True, creationflags=creationflags,
+            timeout=12, close_fds=True, creationflags=creationflags, env=env,
         )
         return completed.returncode == 0
     except (OSError, subprocess.SubprocessError):
@@ -931,7 +1005,13 @@ class WincGistsApp:
 
         # normalized local cache path -> (gist id, gist file name)
         self.opened: dict[str, tuple[str, str]] = {}
+        # normalized local cache path -> reason saving is unsafe
+        self.readonly: dict[str, str] = {}
         self.last_opened: tuple[str, str] | None = None
+        # sha256 of the file content the user actually edited in Winc, keyed
+        # by normalized editor path. Used to detect a remote change between
+        # opening the file and saving it back.
+        self.opened_bases: dict[str, str] = {}
         self.show_more = False
 
     # ---- settings / token ----------------------------------------------
@@ -1012,6 +1092,9 @@ class WincGistsApp:
             self.auth_error = "GitHub 刷新登录时返回了意外的响应。"
             return None
         updated["client_id"] = getattr(client, "client_id", "")
+        # Keep the refreshed credential bound to the same API origin.  The
+        # binding is what stops `apiBase` changes from leaking the token.
+        updated.setdefault("api_base", record.get("api_base") or self.api_base())
         save_error: str | None = None
         try:
             self.token_store.save(updated)
@@ -1036,6 +1119,20 @@ class WincGistsApp:
             token: str | None = None
             kind: str | None = None
             record = self._oauth_record if self._oauth_loaded else self._load_oauth_record()
+            current_base = self.api_base()
+            if record:
+                bound = record.get("api_base")
+                if not isinstance(bound, str) or not bound:
+                    self.auth_error = ("已保存的 GitHub 登录缺少服务器绑定信息；"
+                                       "为避免把令牌发给其他地址，请重新登录。")
+                    record = None
+                elif (self._normalize_api_base(bound)
+                      != self._normalize_api_base(current_base)):
+                    self.auth_error = (
+                        f"已保存的 GitHub 登录属于 {bound}，当前 API 地址是 {current_base}；"
+                        "为避免把令牌发给其他服务器，请重新登录。"
+                    )
+                    record = None
             if record:
                 access = record.get("access_token")
                 expires_at = record.get("expires_at")
@@ -1065,9 +1162,60 @@ class WincGistsApp:
                        or os.environ.get("GISTPAD_TOKEN", "").strip())
                 if env:
                     token, kind = env, "pat"
+            if token and kind == "pat" and not self._bind_pat_host(token):
+                token, kind = None, None
             self._token = token
             self._token_kind = kind
             return token
+
+    @staticmethod
+    def _normalize_api_base(value: str) -> str:
+        return str(value or "").strip().rstrip("/").lower()
+
+    def _api_host(self) -> str:
+        return (urllib.parse.urlparse(self.api_base()).hostname or "").lower()
+
+    def _pat_binding_path(self) -> Path:
+        return self.token_store.path.with_name("pat-binding.json")
+
+    def _bind_pat_host(self, token: str) -> bool:
+        """Remember which server a PAT was first used with.
+
+        A PAT has no server identity of its own, so a changed ``apiBase``
+        could otherwise send it to an attacker-controlled host.  Replacing
+        the token itself re-binds it (the fingerprint changes).
+        """
+        host = self._api_host()
+        fingerprint = hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()[:32]
+        path = self._pat_binding_path()
+        binding: Any = None
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(record, dict):
+                binding = record.get("binding")
+        except (OSError, ValueError):
+            binding = None
+        if isinstance(binding, dict) and binding.get("fingerprint") == fingerprint:
+            bound_host = binding.get("host")
+            if isinstance(bound_host, str) and bound_host \
+                    and bound_host.lower() != host:
+                self.auth_error = (
+                    f"已配置的 Personal Access Token 只允许用于 {bound_host}，"
+                    f"当前 API 地址是 {host}。请改回该服务器，或重新配置 token。"
+                )
+                return False
+            return True
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(
+                {"binding": {"fingerprint": fingerprint, "host": host}},
+                ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            # A read-only data directory must not make the token unusable.
+            pass
+        return True
 
     def api_base(self) -> str:
         raw = (os.environ.get("WINC_GISTS_API_BASE")
@@ -1095,7 +1243,7 @@ class WincGistsApp:
             headers = {
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
-                "User-Agent": "WincGists/0.2.0",
+                "User-Agent": f"WincGists/{PLUGIN_VERSION}",
                 "Authorization": "Bearer " + token,
             }
             if data is not None:
@@ -1394,7 +1542,7 @@ class WincGistsApp:
     def _oauth_finish_success(self, flow: dict, payload: dict,
                               client: GitHubOAuth) -> None:
         try:
-            record = _oauth_token_record(payload)
+            record = _oauth_token_record(payload, api_base=client.api_base)
             record["client_id"] = str(getattr(client, "client_id", "") or "")
             login = ""
             try:
@@ -1488,16 +1636,67 @@ class WincGistsApp:
     # ---- cache paths -----------------------------------------------------
 
     def cache_path(self, gid: str, name: str) -> Path:
-        folder = CACHE_ROOT / safe_cache_name(gid)
-        return folder / safe_cache_name(name)
+        return self._cache_folder(gid) / safe_cache_name(name)
 
-    def write_cache_file(self, gid: str, name: str, gist_file: dict) -> Path:
-        folder = CACHE_ROOT / safe_cache_name(gid)
+    def _cache_folder(self, gid: str) -> Path:
+        return CACHE_ROOT / safe_cache_name(gid)
+
+    def _cache_meta_path(self, gid: str) -> Path:
+        return self._cache_folder(gid) / CACHE_META_NAME
+
+    def load_cache_meta(self, gid: str) -> dict:
+        """Per-Gist cache bookkeeping: last-synced hashes and timestamp."""
+        try:
+            data = json.loads(self._cache_meta_path(gid).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        files = data.get("files") if isinstance(data, dict) else None
+        updated = data.get("gist_updated_at") if isinstance(data, dict) else None
+        return {
+            "files": files if isinstance(files, dict) else {},
+            "gist_updated_at": updated if isinstance(updated, str) else None,
+        }
+
+    def save_cache_meta(self, gid: str, meta: dict) -> None:
+        folder = self._cache_folder(gid)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            tmp = folder / (CACHE_META_NAME + ".tmp")
+            tmp.write_text(json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+                           encoding="utf-8")
+            os.replace(tmp, folder / CACHE_META_NAME)
+        except OSError:
+            pass
+
+    def record_cache_base(self, gid: str, name: str, data: bytes, *,
+                          truncated: bool = False) -> None:
+        meta = self.load_cache_meta(gid)
+        meta["files"][name] = {
+            "sha256": file_sha256(data),
+            "size": len(data),
+            "truncated": bool(truncated),
+        }
+        if self.current_id == gid and isinstance((self.current or {}).get("updated_at"), str):
+            meta["gist_updated_at"] = self.current["updated_at"]
+        self.save_cache_meta(gid, meta)
+
+    def _cache_entry(self, gid: str, name: str) -> dict:
+        entry = self.load_cache_meta(gid)["files"].get(name)
+        return entry if isinstance(entry, dict) else {}
+
+    def _cache_base(self, gid: str, name: str) -> str | None:
+        sha = self._cache_entry(gid, name).get("sha256")
+        return sha if isinstance(sha, str) and sha else None
+
+    def write_cache_bytes(self, gid: str, name: str, data: bytes) -> Path:
+        folder = self._cache_folder(gid)
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / safe_cache_name(name)
-        data = _decode_gist_file(gist_file)
         path.write_bytes(data)
         return path
+
+    def write_cache_file(self, gid: str, name: str, gist_file: dict) -> Path:
+        return self.write_cache_bytes(gid, name, _decode_gist_file(gist_file))
 
     def _file_items(self) -> list[tuple[str, dict]]:
         files = (self.current or {}).get("files") or {}
@@ -1516,30 +1715,83 @@ class WincGistsApp:
         gid = str(self.current.get("id") or self.current_id or "")
         if not gid:
             return
+        self.notice = None
+        self.notice_tone = "success"
+        self.error = None
         local_modified = False
+        remote_updated = False
+        incomplete = False
         try:
             path = self.cache_path(gid, name)
+            key = normalize_path(str(path))
+            self.readonly.pop(key, None)
             incoming = _decode_gist_file(gist_file)
-            if path.exists() and path.read_bytes() != incoming:
-                # A cache file can already contain edits the user has not yet
-                # written back to GitHub (or a plugin reloaded while the editor
-                # stayed open). Never overwrite those edits with the remote
-                # copy just because the file card was clicked again.
-                local_modified = True
-            else:
-                path = self.write_cache_file(gid, name, gist_file)
+            incomplete = _truncated_gist_file(gist_file, incoming)
+            if incomplete:
+                # The REST API truncates files above 1 MB.  Pull the real
+                # bytes from raw_url so saving can never write back a
+                # truncated file; if that also fails, open read-only.
+                full = fetch_full_gist_file(gist_file)
+                if full is not None:
+                    incoming, incomplete = full, False
+            remote_hash = file_sha256(incoming)
+            local = path.read_bytes() if path.exists() else None
+            local_hash = file_sha256(local) if local is not None else None
+            base = self._cache_base(gid, name)
+            write = True
+            if local is not None and local_hash != remote_hash:
+                if base and local_hash == base:
+                    # The local file is exactly what we last synced, so only
+                    # GitHub moved.  Refresh the cache instead of opening a
+                    # stale copy that would later overwrite the new content.
+                    remote_updated = True
+                elif base and remote_hash == base:
+                    # Only the local file changed; keep the user's edits.
+                    local_modified = True
+                    write = False
+                else:
+                    pick = self.ask_pick(
+                        f"{name}：本地缓存和 GitHub 上的内容都变了",
+                        [
+                            {"label": "取消打开"},
+                            {"label": "打开本地版本", "detail": "保存前还会再次检查远端"},
+                            {"label": "用远端内容覆盖本地缓存", "detail": "本地未保存的修改会丢失"},
+                        ],
+                        0,
+                    )
+                    if pick is None or pick == 0:
+                        return
+                    write = pick == 2
+                    local_modified = not write
+            if write:
+                path = self.write_cache_bytes(gid, name, incoming)
+                self.record_cache_base(gid, name, incoming, truncated=incomplete)
+            elif local is not None and local_hash == remote_hash:
+                self.record_cache_base(gid, name, incoming, truncated=incomplete)
+            if incomplete:
+                self.readonly[key] = "GitHub 未返回完整文件内容"
         except Exception as exc:
-            self.error = f"无法写入缓存文件：{exc}"
+            self.error = f"无法准备缓存文件：{exc}"
             self.render()
             return
         self.opened[normalize_path(str(path))] = (gid, name)
+        # This is the remote revision the user is editing against.  Using
+        # the local bytes here would make an ordinary "keep my unsaved
+        # cache edits" open look like a remote change at save time.
+        self.opened_bases[normalize_path(str(path))] = remote_hash
         self.last_opened = (gid, name)
 
-        if local_modified:
+        if incomplete:
+            self.notice_tone = "warning"
+            self.notice = (f"{name} 超过 GitHub API 的 1 MB 返回上限，无法取得完整内容；"
+                           "已打开的内容仅供查看，保存已禁用。请在 GitHub 网页上编辑。")
+        elif local_modified:
+            self.notice_tone = "warning"
             self.notice = (f"检测到本地缓存 {name} 有未写回 Gist 的修改，已保留本地内容并打开。"
                            "编辑后回到此页点「保存当前编辑器」写回 GitHub。")
-        elif gist_file.get("truncated"):
-            self.notice = "该文件内容被 GitHub 截断，已打开的是截断内容；完整文件请在 GitHub 查看。"
+        elif remote_updated:
+            self.notice_tone = "info"
+            self.notice = "GitHub 上的内容已更新，已把最新版本同步到本地缓存并打开。"
 
         # winc/openFile is a notification (no JSON-RPC id); Winc answers
         # unknown requests with -32601. Only an optional line/column jump
@@ -1570,6 +1822,12 @@ class WincGistsApp:
             self.render()
             return
         gid, name = target
+        key = normalize_path(path)
+        if key in self.readonly:
+            self.error = (f"{name} 当前为只读：{self.readonly[key]}。"
+                          "请勿把不完整的内容写回 GitHub。")
+            self.render()
+            return
         if self.current_id and gid != self.current_id:
             self.error = (f"当前编辑器属于另一个 Gist（{gid[:8]}…），不是正在查看的 Gist。"
                           "请回到该 Gist 的详情页再点保存。")
@@ -1578,12 +1836,51 @@ class WincGistsApp:
         self.loading = True
         self.error = None
         self.render()
+        base = self.opened_bases.get(key) or self._cache_base(gid, name)
+        overwrite_remote = False
         try:
-            res = self.api("/gists/" + urllib.parse.quote(gid, safe=""), "PATCH",
+            gist_path = "/gists/" + urllib.parse.quote(gid, safe="")
+            remote = self.api(gist_path, "GET")
+            remote_files = remote.get("files") if isinstance(remote, dict) else None
+            remote_file = remote_files.get(name) if isinstance(remote_files, dict) else None
+            if not isinstance(remote_file, dict):
+                self.error = (f"GitHub 上的这个 Gist 已经没有文件 {name}（可能已在别处被删除或重命名）。"
+                              "未写入任何内容；请刷新后重新打开。")
+                return
+            remote_data = _decode_gist_file(remote_file)
+            if _truncated_gist_file(remote_file, remote_data):
+                self.error = ("GitHub 未返回该文件的完整远端版本（被截断），"
+                              "无法安全确认是否与本地基线一致；已取消保存。")
+                return
+            remote_hash = file_sha256(remote_data)
+            if base is None or remote_hash != base:
+                pick = self.ask_pick(
+                    f"{name}：GitHub 上的内容在你打开之后被修改了",
+                    [
+                        {"label": "取消保存", "detail": "推荐：先刷新 Gist，保留双方内容后手动合并"},
+                        {"label": "仍用当前编辑器内容覆盖远端",
+                         "detail": "远端的新修改会丢失"},
+                    ],
+                    0,
+                )
+                if pick != 1:
+                    self.error = "远端已变化，已取消保存。请点文件卡片重新打开以取得最新版本。"
+                    return
+                overwrite_remote = True
+            res = self.api(gist_path, "PATCH",
                            {"files": {name: {"content": text}}})
             if isinstance(res, dict):
                 self.current = res
+            data = text.encode("utf-8")
+            self.write_cache_bytes(gid, name, data)
+            self.record_cache_base(gid, name, data)
+            self.opened_bases[key] = file_sha256(data)
+            self.readonly.pop(key, None)
+            self.notice_tone = "success"
             self.notice = f"已把当前编辑器内容保存回 Gist 的 {name}。"
+            if overwrite_remote:
+                self.notice_tone = "warning"
+                self.notice = (f"已用编辑器内容覆盖远端的 {name}；远端的修改已被替换。")
         except GistError as exc:
             self.error = str(exc)
         finally:
@@ -1617,6 +1914,19 @@ class WincGistsApp:
             self.render()
             return
         gid = str(self.current.get("id") or self.current_id or "")
+        existing = (self.current.get("files") or {})
+        if isinstance(existing, dict) and name in existing:
+            pick = self.ask_pick(
+                f"Gist 中已有文件 {name}",
+                [
+                    {"label": "取消，换一个文件名"},
+                    {"label": f"用编辑器内容替换已有文件 {name}",
+                     "detail": "该文件在 GitHub 上的现有内容会被覆盖"},
+                ],
+                0,
+            )
+            if pick != 1:
+                return
         self.loading = True
         self.error = None
         self.render()
@@ -1625,7 +1935,14 @@ class WincGistsApp:
                            {"files": {name: {"content": text}}})
             if isinstance(res, dict):
                 self.current = res
-            self.notice = f"已添加文件 {name}。"
+            data = text.encode("utf-8")
+            self.write_cache_bytes(gid, name, data)
+            self.record_cache_base(gid, name, data)
+            for k, (og, oname) in list(self.opened.items()):
+                if og == gid and oname == name:
+                    self.opened_bases[k] = file_sha256(data)
+                    self.readonly.pop(k, None)
+            self.notice = f"已写入文件 {name}。"
         except GistError as exc:
             self.error = str(exc)
         finally:
@@ -1653,6 +1970,14 @@ class WincGistsApp:
                            {"files": {name: None}})
             if isinstance(res, dict):
                 self.current = res
+            meta = self.load_cache_meta(gid)
+            if meta["files"].pop(name, None) is not None:
+                self.save_cache_meta(gid, meta)
+            for k, (og, oname) in list(self.opened.items()):
+                if og == gid and oname == name:
+                    self.opened.pop(k, None)
+                    self.opened_bases.pop(k, None)
+                    self.readonly.pop(k, None)
             self.notice = f"已从 Gist 删除文件 {name}。"
         except GistError as exc:
             self.error = str(exc)
@@ -1719,7 +2044,7 @@ class WincGistsApp:
         pick = self.ask_pick(
             "新建 Gist — 可见性",
             [
-                {"label": "Secret Gist（私有，仅自己可访问）", "detail": "默认；不出现在个人主页或搜索中"},
+                {"label": "Secret Gist（未列出，知晓链接者可访问）", "detail": "默认；不出现在个人主页或搜索中，但链接可被任何人访问"},
                 {"label": "Public Gist（公开）", "detail": "任何人都可以看到并搜索到"},
             ],
             0,
@@ -2073,7 +2398,7 @@ class WincGistsApp:
             except TypeError:
                 count = 0
             desc = str(g.get("description") or "(无描述)").strip() or "(无描述)"
-            visibility = "公开" if g.get("public") else "私密"
+            visibility = "公开" if g.get("public") else "未列出"
             date = str(g.get("updated_at") or "")[:10]
             meta = f"{visibility} · {count} 个文件" + (f" · {date}" if date else "")
             children = [t(desc), t(meta, muted=True)]
@@ -2099,7 +2424,7 @@ class WincGistsApp:
 
         desc = str(g.get("description") or "(无描述)").strip() or "(无描述)"
         nodes.append(h(desc))
-        meta = ("公开" if g.get("public") else "私密") + f" · {len(self._file_items())} 个文件"
+        meta = ("公开" if g.get("public") else "未列出") + f" · {len(self._file_items())} 个文件"
         if g.get("updated_at"):
             meta += " · 更新于 " + str(g.get("updated_at"))[:19].replace("T", " ")
         nodes.append(t(meta, muted=True))
@@ -2112,12 +2437,17 @@ class WincGistsApp:
             btn("detail:refresh", "刷新", compact=True),
             btn("detail:more", "收起更多" if self.show_more else "更多操作", compact=True),
         ]))
-        can_save = bool(self.last_opened and self.last_opened[0] == self.current_id)
+        opened_key = normalize_path(str(self.cache_path(self.current_id or "", self.last_opened[1]))) \
+            if (self.current_id and self.last_opened and self.last_opened[0] == self.current_id) else ""
+        blocked_reason = self.readonly.get(opened_key) if opened_key else None
+        can_save = bool(opened_key) and not blocked_reason
         if can_save:
             nodes.append(btn(
                 "detail:sync", "保存当前编辑器", primary=True,
                 tooltip=f"把当前 Winc 编辑器全文写回：{self.last_opened[1]}",
             ))
+        elif blocked_reason:
+            nodes.append(t(f"保存已禁用：{blocked_reason}。", tone="warning"))
         else:
             nodes.append(t("点击文件卡片在 Winc 中打开；编辑后回到这里保存。", muted=True))
         if self.loading:
@@ -2137,7 +2467,7 @@ class WincGistsApp:
             if detail:
                 children.append(t(detail, muted=True))
             if f.get("truncated"):
-                children.append(t("内容被 GitHub 截断", tone="warning"))
+                children.append(t("GitHub API 返回的内容被截断（超过 1 MB）", tone="warning"))
             # 整个文件卡片都是打开目标；右侧只额外保留复制 RAW 链接。
             raw_url = f.get("raw_url")
             if isinstance(raw_url, str) and raw_url.strip():

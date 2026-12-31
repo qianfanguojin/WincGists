@@ -445,10 +445,12 @@ class DispatchTests(unittest.TestCase):
         path = app.cache_path(gid, "a.txt")
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"local draft")
+        app.ask_pick = mock.Mock(return_value=1)  # type: ignore[method-assign]
         try:
             app.action_open_file(0)
             self.assertEqual(path.read_bytes(), b"local draft")
             self.assertIn("已保留本地内容", app.notice or "")
+            app.ask_pick.assert_called_once()
             opens = [params for method, params in app.rpc.sent if method == "winc/openFile"]
             self.assertEqual(len(opens), 1)
             self.assertEqual(app.last_opened, (gid, "a.txt"))
@@ -556,21 +558,31 @@ class BrowserOpenTests(unittest.TestCase):
         self.assertEqual(argv[5], "-EncodedCommand")
         script = base64.b64decode(argv[6]).decode("utf-16le")
         self.assertIn("Windows.System.Launcher", script)
-        self.assertIn("LaunchUriAsync([Uri]'https://github.com/login/device')", script)
+        self.assertIn("LaunchUriAsync([Uri]$env:WINC_GISTS_OPEN_URL)", script)
         kwargs = run.call_args.kwargs
+        self.assertEqual(kwargs["env"]["WINC_GISTS_OPEN_URL"], "https://github.com/login/device")
         self.assertEqual(kwargs["timeout"], 12)
         self.assertTrue(kwargs["close_fds"])
         self.assertEqual(kwargs["stdout"], wg.subprocess.DEVNULL)
         self.assertEqual(kwargs["stderr"], wg.subprocess.DEVNULL)
 
-    def test_winrt_script_escapes_quotes_in_url(self) -> None:
+    def test_winrt_script_never_interpolates_url_into_powershell(self) -> None:
         with mock.patch.object(wg.os, "name", "nt"), \
                 mock.patch.object(wg.os.environ, "get", return_value=r"C:\Windows"), \
                 mock.patch.object(wg.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
             self.assertTrue(wg.open_authorization_page("https://example.test/a'b"))
         argv = run.call_args.args[0]
         script = base64.b64decode(argv[6]).decode("utf-16le")
-        self.assertIn("[Uri]'https://example.test/a''b'", script)
+        self.assertNotIn("example.test", script)
+        self.assertEqual(run.call_args.kwargs["env"]["WINC_GISTS_OPEN_URL"], "https://example.test/a'b")
+
+    def test_unsafe_authorization_url_is_rejected(self) -> None:
+        for bad in ("http://github.com/login/device", "https://user:pw@github.com/x",
+                    "https://github.com/x\ncalc", "javascript:alert(1)", ""):
+            with mock.patch.object(wg.os, "name", "nt"), \
+                    mock.patch.object(wg.subprocess, "run") as run:
+                self.assertFalse(wg.open_authorization_page(bad), bad)
+            run.assert_not_called()
 
     def test_non_windows_defers_to_winc_open_url(self) -> None:
         with mock.patch.object(wg.os, "name", "posix"), mock.patch.object(wg.subprocess, "run") as run:
@@ -614,16 +626,21 @@ class SyncSafetyTests(unittest.TestCase):
     def test_opened_editor_uploads_to_matching_gist(self) -> None:
         path = str(wg.CACHE_ROOT / "gid-a" / "notes.md")
         app = self.make_app({"path": path, "text": "edited"})
-        app.opened[wg.normalize_path(path)] = ("gid-a", "notes.md")
+        key = wg.normalize_path(path)
+        app.opened[key] = ("gid-a", "notes.md")
+        app.opened_bases[key] = wg.file_sha256(b"base")
         calls: list[tuple] = []
 
         def api(url: str, method: str = "GET", payload=None):
             calls.append((url, method, payload))
+            if method == "GET":
+                return {"id": "gid-a", "files": {"notes.md": {"content": "base", "truncated": False}}}
             return {"id": "gid-a"}
 
         app.api = api  # type: ignore[method-assign]
         app.action_sync_current()
-        self.assertEqual(calls, [("/gists/gid-a", "PATCH",
+        self.assertEqual(calls, [("/gists/gid-a", "GET", None),
+                                  ("/gists/gid-a", "PATCH",
                                   {"files": {"notes.md": {"content": "edited"}}})])
         self.assertIn("已把当前编辑器内容保存回", app.notice or "")
 
@@ -634,6 +651,116 @@ class SyncSafetyTests(unittest.TestCase):
         app.api = lambda *a, **k: self.fail("must not call the API")  # type: ignore[method-assign]
         app.action_sync_current()
         self.assertIn("另一个 Gist", app.error or "")
+
+
+class SafetyTests(unittest.TestCase):
+    def make_app(self) -> wg.WincGistsApp:
+        app = wg.WincGistsApp()
+        app.rpc = FakeRpc()
+        app.rpc.request = mock.Mock(return_value={"value": None})  # type: ignore[method-assign]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        app.token_store = wg.TokenStore(Path(tmp.name) / "oauth.json")
+        app.handle("winc/initialize", {"settings": {"apiBase": "https://api.github.com"}})
+        return app
+
+    def test_truncated_file_is_replaced_with_full_raw_content(self) -> None:
+        app = self.make_app()
+        gid = "truncated-open-test"
+        app.current_id = gid
+        app.current = {"id": gid, "files": {"big.txt": {
+            "content": "PARTIAL", "truncated": True, "size": 12,
+            "raw_url": "https://raw.example.test/big.txt",
+        }}}
+        with mock.patch.object(wg, "fetch_full_gist_file", return_value=b"FULL-CONTENT"):
+            app.action_open_file(0)
+        self.assertEqual(app.cache_path(gid, "big.txt").read_bytes(), b"FULL-CONTENT")
+        self.assertNotIn(wg.normalize_path(str(app.cache_path(gid, "big.txt"))), app.readonly)
+        self.assertIsNone(app.error)
+
+    def test_truncated_file_without_full_content_opens_read_only(self) -> None:
+        app = self.make_app()
+        gid = "truncated-readonly-test"
+        app.current_id = gid
+        app.current = {"id": gid, "files": {"big.txt": {
+            "content": "PARTIAL", "truncated": True, "size": 999,
+            "raw_url": "https://raw.example.test/big.txt",
+        }}}
+        with mock.patch.object(wg, "fetch_full_gist_file", return_value=None):
+            app.action_open_file(0)
+        key = wg.normalize_path(str(app.cache_path(gid, "big.txt")))
+        self.assertIn(key, app.readonly)
+        self.assertIn("保存已禁用", app.notice or "")
+
+    def test_fetch_full_gist_file_checks_https_and_size(self) -> None:
+        gist_file = {"raw_url": "http://raw.example.test/a", "size": 3}
+        self.assertIsNone(wg.fetch_full_gist_file(gist_file))
+
+        gist_file = {"raw_url": "https://raw.example.test/a", "size": 3}
+        response = mock.MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b"abc"
+        with mock.patch.object(wg.urllib.request, "urlopen", return_value=response):
+            self.assertEqual(wg.fetch_full_gist_file(gist_file), b"abc")
+
+    def test_oauth_token_bound_to_other_api_base_is_refused(self) -> None:
+        app = self.make_app()
+        app.settings["apiBase"] = "https://evil.example"
+        app._oauth_record = wg._oauth_token_record(
+            {"access_token": "gho_secret", "scope": "gist"}, api_base="https://api.github.com")
+        app._oauth_loaded = True
+        self.assertIsNone(app.get_token())
+        self.assertIn("属于 https://api.github.com", app.auth_error or "")
+
+    def test_pat_is_refused_after_api_base_changes_host(self) -> None:
+        app = self.make_app()
+        with mock.patch.dict(wg.os.environ, {"WINC_GISTS_TOKEN": "pat-secret"}):
+            self.assertEqual(app.get_token(), "pat-secret")
+            app.settings["apiBase"] = "https://evil.example"
+            app.get_token(reset=True)
+        self.assertIsNone(app._token)
+        self.assertIn("只允许用于 api.github.com", app.auth_error or "")
+
+    def test_add_editor_file_asks_before_overwriting_same_name(self) -> None:
+        app = self.make_app()
+        app.current = {"id": "gid-add", "files": {"notes.md": {"content": "old"}}}
+        app.current_id = "gid-add"
+        app.get_editor = lambda: {"text": "new", "path": "C:\\tmp\\notes.md"}  # type: ignore[method-assign]
+        app.ask_input = mock.Mock(return_value="notes.md")  # type: ignore[method-assign]
+        app.ask_pick = mock.Mock(return_value=0)  # type: ignore[method-assign]
+        app.api = mock.Mock()  # type: ignore[method-assign]
+        app.action_add_editor_file()
+        app.ask_pick.assert_called_once()
+        app.api.assert_not_called()
+
+    def test_saving_preserved_local_edits_does_not_report_false_remote_change(self) -> None:
+        app = self.make_app()
+        gid = "local-edits-save-test"
+        app.current_id = gid
+        app.current = {"id": gid, "files": {"notes.md": {"content": "base", "truncated": False}}}
+        path = app.cache_path(gid, "notes.md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"local edit")
+        app.record_cache_base(gid, "notes.md", b"base")
+        app.action_open_file(0)
+        self.assertEqual(app.opened_bases[wg.normalize_path(str(path))], wg.file_sha256(b"base"))
+
+        app.get_editor = lambda: {"path": str(path), "text": "local edit"}  # type: ignore[method-assign]
+        app.ask_pick = mock.Mock(return_value=0)  # type: ignore[method-assign]
+        calls: list[tuple] = []
+
+        def api(url: str, method: str = "GET", payload=None):
+            calls.append((url, method, payload))
+            if method == "GET":
+                return {"id": gid, "files": {"notes.md": {"content": "base", "truncated": False}}}
+            return {"id": gid}
+
+        app.api = api  # type: ignore[method-assign]
+        app.action_sync_current()
+        app.ask_pick.assert_not_called()
+        self.assertIn(("/gists/" + gid, "PATCH",
+                       {"files": {"notes.md": {"content": "local edit"}}}), calls)
+        self.assertIn("已把当前编辑器内容保存回", app.notice or "")
 
 
 class ManifestTests(unittest.TestCase):
@@ -886,7 +1013,7 @@ class GitHubOAuthClientTests(unittest.TestCase):
                                                "scope": "gist offline_access"})
         self.assertEqual(requests[0]["accept"], "application/json")
         self.assertEqual(requests[0]["content_type"], "application/x-www-form-urlencoded")
-        self.assertEqual(requests[0]["user_agent"], "WincGists/0.2.0")
+        self.assertEqual(requests[0]["user_agent"], f"WincGists/{wg.PLUGIN_VERSION}")
         self.assertEqual(requests[1]["form"]["grant_type"], wg.DEVICE_GRANT_TYPE)
         self.assertEqual(requests[1]["form"]["device_code"], "dev-123")
         self.assertEqual(requests[3]["form"]["device_code"], "dev-123")
@@ -913,6 +1040,7 @@ class FakeOAuthClient:
     def __init__(self, poll_sequence=None, *, login: str = "alice",
                  refresh_result=None, refresh_error=None) -> None:
         self.client_id = "cid-test"
+        self.api_base = "https://api.github.com"
         self.device = {
             "device_code": "dev-123", "user_code": "ABCD-1234",
             "verification_uri": "https://github.com/login/device",
@@ -989,7 +1117,7 @@ class AppOAuthTests(unittest.TestCase):
         record = wg._oauth_token_record({
             "access_token": access, "token_type": "bearer", "scope": "gist offline_access",
             "refresh_token": refresh, "expires_in": 28800, "refresh_token_expires_in": 15897600,
-        })
+        }, api_base="https://api.github.com")
         record["login"] = "alice"
         return record
 

@@ -5,11 +5,11 @@
 ## 功能
 
 - 侧栏 **WincGists** 页面：通过 **GitHub OAuth Device Flow** 登录（推荐），也支持 Personal Access Token 备选
-- 列出你的 GitHub Gist（描述、公开/私密、文件数、更新时间）
+- 列出你的 GitHub Gist（描述、公开/未列出、文件数、更新时间）
 - 搜索：按 Gist 描述或文件名本地筛选
 - 详情：查看 Gist 的全部文件，一键在 Winc 编辑器标签中打开某个文件；每个文件旁有「复制 RAW 链接」，一键把 GitHub API 返回的该文件 `raw_url` 写入剪贴板
 - 编辑：打开的是本地缓存副本；修改并保存后，回到 WincGists 点「保存当前编辑器」把全文 PATCH 回去
-- 新建：用当前编辑器的内容创建新 Gist（可填描述、选公开/私密、文件名）
+- 新建：用当前编辑器的内容创建新 Gist（可填描述、选公开/未列出、文件名）
 - 快速操作：`Ctrl+Alt+O`（或点击状态栏 `Gists N`）打开原生快速选择，筛选并进入 Gist；编辑器右键可「用当前文件新建 Gist」，选中文本后用 `Ctrl+Alt+Shift+N` 把选区另存为新的 Gist；`Ctrl+Alt+G` 打开侧栏页面
 - 状态反馈：状态栏显示 `Gists N` / `Gists !` / `Gists …`，侧栏图标同步显示数量或提醒徽标
 - 管理：向 Gist 添加当前编辑器为新文件、删除文件、Fork、删除 Gist
@@ -42,6 +42,8 @@ OAuth App 的公开 Client ID 已内置在 `main.py` 的 `GITHUB_CLIENT_ID` 中�
 
 凭据优先级：已保存的 OAuth 凭据（可自动刷新）→ `githubToken` secret → 环境变量 `WINC_GISTS_TOKEN` / `GISTPAD_TOKEN`（仅本地测试用）。OAuth 登录存在时优先使用 OAuth；需要回到 PAT 时先点「退出 GitHub 登录」。
 
+> **升级到 0.3.2：**OAuth 凭据和 PAT 现在绑定首次使用的 API 主机。旧版本保存的 OAuth 凭据没有主机绑定信息，会被拒绝并要求重新登录；这是为了防止修改 `apiBase` 后把 github.com 的令牌发送到其他服务器。
+
 ## 安装与兼容性
 
 > **兼容性：需要 Winc 0.4.0 或更高版本。** Winc 0.4.0 已正式支持 `type: "code"` 插件；0.3.1030 及更早版本无法运行 WincGists。
@@ -55,7 +57,7 @@ WincGists 只用 Python 标准库，没有编译产物。GitHub Release 中为�
 ### 从 Git、ZIP 或本地源码运行
 
 1. **系统 Python：**确认 `PATH` 中有 `python3` 或 `python`（3.10+）。Release 运行时包仍由该解释器执行，插件不会下载或捆绑 Python。
-2. **从 Git / ZIP 安装：**Winc 0.4.0 会从 `main.binaries` 下载对应的 GitHub Release 运行时包，因此仓库必须先发布与 `plugin.json` 版本一致的 Release（如 `v0.3.1`）。
+2. **从 Git / ZIP 安装：**Winc 0.4.0 会从 `main.binaries` 下载对应的 GitHub Release 运行时包，因此仓库必须先发布与 `plugin.json` 版本一致的 Release（如 `v0.3.2`）。
 3. **本地就地调试：**就地加载文件夹时 Winc 不会下载 `main.binaries`。先在仓库根目录执行 `python scripts/package.py --extract plugins/wincgists/.winc-bin`，再把 `plugins/wincgists/` 加载到 Winc；`.winc-bin/` 是已忽略的构建产物。
 4. **授权：**按 Winc 的插件授权提示确认进程和文件权限。Winc 0.4.0 还会单独请求一次 **代码插件启动权限**（`codeActivation`，绑定启动命令和自动打开规则）：在通知里点「允许」。若设置页只显示插件“已开启”，但诊断仍提示 `main: 权限未覆盖`、菜单命令“既不是内置命令，也不是已开启插件的命令”，通常就是这一步尚未批准；关闭再开启 WincGists，或重新打开 Winc，让授权通知再次出现后点「允许」。这些诊断在授权前可能具有误导性，不代表清单语法或启动命令有误。
 5. **登录：**授权完成后，在 Winc 侧栏点 **WincGists** 图标，再点「通过 GitHub 登录」，在浏览器里用 GitHub 账号授权。
@@ -79,7 +81,11 @@ WincGists 只用 Python 标准库，没有编译产物。GitHub Release 中为�
 | 删除文件 | 详情页「更多操作」→ 对应文件的「删除」→ 确认 |
 | Fork / 删除 Gist | 详情页「更多操作」→ 对应按钮（删除不可恢复） |
 
-文件在打开前写入 `%USERPROFILE%\AppData\LocalLow\WincGists\cache\<gist-id>\<文件名>`（其他系统为 `$XDG_CACHE_HOME/winc-gists/cache` 或 `~/.cache/winc-gists/cache`）。如果缓存已存在且内容与 GitHub 上不同，插件会保留本地内容并提示有未写回 Gist 的修改，不会用远端版本静默覆盖；只有缓存不存在或内容一致时才写入远端内容。
+文件在打开前写入 `%USERPROFILE%\AppData\LocalLow\WincGists\cache\<gist-id>\<文件名>`（其他系统为 `$XDG_CACHE_HOME/winc-gists/cache` 或 `~/.cache/winc-gists/cache`）。缓存记录上次同步时的内容摘要：
+
+- 只有远端变化时，自动刷新本地缓存并打开最新版本。
+- 只有本地变化时，保留本地内容，并提示尚未写回 Gist。
+- 两边都变化时，让你选择取消、打开本地版本或用远端覆盖；无论选哪种，写回前都会再检查一次远端。
 
 ## 权限与设置
 
@@ -101,7 +107,7 @@ WincGists 只用 Python 标准库，没有编译产物。GitHub Release 中为�
 ## 数据与隐私
 
 - **读取：**仅从 `apiBase`（默认 GitHub REST API）读取当前登录账号的 Gist 列表、描述、文件内容和 `raw_url`；读取本机保存的 OAuth 凭据和插件缓存；只有在你主动执行「用当前文件新建 Gist」「将选区保存为新 Gist」「添加当前编辑器为新文件」或「保存当前编辑器」时，才通过 `winc/getEditor` 读取对应的编辑器内容。
-- **发送：**OAuth Device Flow 请求、Gist 查询、创建、编辑、删除、Fork 请求以及 `Authorization` 凭据只发送到 `apiBase` 对应的主机；企业版地址由你配置。插件不包含遥测，不向其他第三方服务发送数据。
+- **发送：**OAuth Device Flow 请求、Gist 查询、创建、编辑、删除、Fork 请求以及 `Authorization` 凭据只发送到 `apiBase` 对应的主机；企业版地址由你配置。OAuth 凭据与 PAT 都会绑定首次使用的 API 主机，修改 `apiBase` 后必须重新登录或重新配置 token，插件不会把凭据转发到新主机。打开授权页只接受 `https://` 地址，且 URL 通过环境变量传给启动脚本，不拼接进 PowerShell 代码。插件不包含遥测，不向其他第三方服务发送数据。
 - **保存在本机：**OAuth access/refresh token 保存在 `AppData\LocalLow\WincGists\oauth.json`（Windows，DPAPI 加密）或 `~/.config/winc-gists/oauth.json`（其他系统，0600）；Gist 缓存保存在对应 LocalLow/XDG 缓存目录。`githubToken` 由 Winc 的 secret 设置管理，插件只通过 `winc/getSecret` 读取。剪贴板只在点击「复制授权码」或「复制 RAW 链接」时写入。GitHub 账号侧保留的授权和 Gist 数据遵循 GitHub 自身政策；退出登录只清理本机凭据，不撤销 GitHub 端 token。
 
 ## 实现要点
@@ -134,12 +140,12 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 
 修改 `main.py` 或 `plugin.json` 后须重新运行 `--update-manifest`，使 Release URL、大小和 SHA-256 与源码一致；CI 的 `--verify` 会拒绝不一致的清单。
 
-测试全部离线，不访问真实 GitHub：76 个插件测试覆盖节点构造、缓存文件名清理、列表搜索/详情页简洁布局与「更多操作」展开、打开文件时保留未上传的本地缓存修改、事件分发、RPC 分帧与请求等待、`winc/openFile` 通知路径、回写时拒绝无关编辑器/其他 Gist；OAuth 部分使用本地假 HTTP 服务器验证 Device Flow 请求字段、`authorization_pending` / `slow_down` / 成功 / HTTP 5xx、DPAPI 加密落盘与清除、刷新、401 自动刷新重试一次、拒绝授权、取消轮询、低完整性可写目录选择与保存失败时保留会话内 token，以及子进程真实驱动 `main.py` stdin/stdout 的集成用例。浏览器启动部分验证 WinRT 启动脚本的编码与 URL 转义、非 Windows 平台不调用子进程、失败时回退 `winc/openUrl`，登录动作成功调起系统浏览器时不重复发送 `winc/openUrl`。复制相关用例验证授权码与「复制授权码」按钮相邻渲染、复制当前一次性用户码、失败提示；详情页为每个含 `raw_url` 的文件显示「复制 RAW 链接」，按文件名排序后的索引复制对应 `raw_url`，缺链接/剪贴板失败/索引失效时给出错误提示。另有 5 个打包测试覆盖确定性 ZIP、清单 URL/大小/摘要、`.winc-bin` 启动命令和解压内容。当前结果：**76 个插件测试 + 5 个打包测试，共 81 tests OK**。
+测试全部离线，不访问真实 GitHub：84 个插件测试覆盖节点构造、缓存文件名清理、列表搜索/详情页简洁布局与「更多操作」展开、截断文件读取与只读回退、缓存冲突提示、同名文件覆盖确认、API 主机绑定、事件分发、RPC 分帧与请求等待、`winc/openFile` 通知路径、回写时拒绝无关编辑器/其他 Gist；OAuth 部分使用本地假 HTTP 服务器验证 Device Flow 请求字段、`authorization_pending` / `slow_down` / 成功 / HTTP 5xx、DPAPI 加密落盘与清除、刷新、401 自动刷新重试一次、拒绝授权、取消轮询、低完整性可写目录选择与保存失败时保留会话内 token，以及子进程真实驱动 `main.py` stdin/stdout 的集成用例。浏览器启动部分验证 WinRT 启动脚本只接受 HTTPS、URL 不进入脚本源码、非 Windows 平台不调用子进程、失败时回退 `winc/openUrl`，登录动作成功调起系统浏览器时不重复发送 `winc/openUrl`。复制相关用例验证授权码与「复制授权码」按钮相邻渲染、复制当前一次性用户码、失败提示；详情页为每个含 `raw_url` 的文件显示「复制 RAW 链接」，按文件名排序后的索引复制对应 `raw_url`，缺链接/剪贴板失败/索引失效时给出错误提示。另有 5 个打包测试覆盖确定性 ZIP、清单 URL/大小/摘要、`.winc-bin` 启动命令和解压内容。当前结果：**84 个插件测试 + 5 个打包测试，共 89 tests OK**。
 
 ## 限制
 
 - GitHub Gist API 的列表分页固定取第一页前 100 个。
-- 内容被 GitHub 截断（`truncated: true`）的文件只能看到截断内容。
+- GitHub API 返回截断（`truncated: true`）时，插件会尝试从 `raw_url` 读取完整内容；如果 `raw_url` 不可用或大小不符，文件以只读方式打开，保存被禁用。
 - 「保存当前编辑器」只接受路径确实由本进程通过 WincGists 打开、且属于当前详情页 Gist 的缓存文件；普通工作区文件、未保存的新文件或其他 Gist 的编辑器会被拒绝上传，不会回退到「最近打开」。
 - 删除 Gist / 文件不可恢复。
 - Gist 列表、当前详情和编辑草稿仅在进程内保留；持久化的只有 OAuth 凭据（PAT 由 Winc secret 存储管理）。
