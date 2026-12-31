@@ -25,7 +25,7 @@ import types
 import unittest
 import urllib.error
 import urllib.parse
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -794,14 +794,16 @@ class OAuthTokenStoreTests(unittest.TestCase):
             "WINC_GISTS_CONFIG_DIR": "",
             "USERPROFILE": r"C:\Users\demo",
         }
-        with mock.patch.object(wg.os, "name", "nt"), mock.patch.dict(wg.os.environ, env, clear=False):
-            # Path() follows the host OS even when os.name is mocked; compare
-            # normalized strings so this Windows-layout assertion also runs on
-            # the Linux CI runner.
-            expected = r"C:\Users\demo\AppData\LocalLow\WincGists"
-            normalize = lambda value: str(value).replace("\\", "/")
-            self.assertEqual(normalize(wg.default_token_path()), expected.replace("\\", "/") + "/oauth.json")
-            self.assertEqual(normalize(wg.default_cache_root()), expected.replace("\\", "/") + "/cache")
+        # Patch the Path factory as well: on Python 3.12/Linux, pathlib picks
+        # WindowsPath whenever os.name is mocked to "nt" and then refuses to
+        # instantiate it.  PureWindowsPath exercises the same Windows layout
+        # without touching the host filesystem.
+        expected = PureWindowsPath(r"C:\Users\demo") / "AppData" / "LocalLow" / "WincGists"
+        with mock.patch.object(wg.os, "name", "nt"), \
+                mock.patch.object(wg, "Path", PureWindowsPath), \
+                mock.patch.dict(wg.os.environ, env, clear=False):
+            self.assertEqual(wg.default_token_path(), expected / "oauth.json")
+            self.assertEqual(wg.default_cache_root(), expected / "cache")
 
     def test_test_override_keeps_state_inside_override_directory(self) -> None:
         override = Path(os.environ["WINC_GISTS_CONFIG_DIR"])
