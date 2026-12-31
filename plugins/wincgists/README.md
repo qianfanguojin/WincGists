@@ -55,7 +55,7 @@ WincGists 只用 Python 标准库，没有编译产物。GitHub Release 中为�
 ### 从 Git、ZIP 或本地源码运行
 
 1. **系统 Python：**确认 `PATH` 中有 `python3` 或 `python`（3.10+）。Release 运行时包仍由该解释器执行，插件不会下载或捆绑 Python。
-2. **从 Git / ZIP 安装：**Winc 0.4.0 会从 `main.binaries` 下载对应的 GitHub Release 运行时包，因此仓库必须先发布与 `plugin.json` 版本一致的 Release（如 `v0.3.0`）。
+2. **从 Git / ZIP 安装：**Winc 0.4.0 会从 `main.binaries` 下载对应的 GitHub Release 运行时包，因此仓库必须先发布与 `plugin.json` 版本一致的 Release（如 `v0.3.1`）。
 3. **本地就地调试：**就地加载文件夹时 Winc 不会下载 `main.binaries`。先在仓库根目录执行 `python scripts/package.py --extract plugins/wincgists/.winc-bin`，再把 `plugins/wincgists/` 加载到 Winc；`.winc-bin/` 是已忽略的构建产物。
 4. **授权：**按 Winc 的插件授权提示确认进程和文件权限。Winc 0.4.0 还会单独请求一次 **代码插件启动权限**（`codeActivation`，绑定启动命令和自动打开规则）：在通知里点「允许」。若设置页只显示插件“已开启”，但诊断仍提示 `main: 权限未覆盖`、菜单命令“既不是内置命令，也不是已开启插件的命令”，通常就是这一步尚未批准；关闭再开启 WincGists，或重新打开 Winc，让授权通知再次出现后点「允许」。这些诊断在授权前可能具有误导性，不代表清单语法或启动命令有误。
 5. **登录：**授权完成后，在 Winc 侧栏点 **WincGists** 图标，再点「通过 GitHub 登录」，在浏览器里用 GitHub 账号授权。

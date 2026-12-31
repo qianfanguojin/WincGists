@@ -655,11 +655,12 @@ class ManifestTests(unittest.TestCase):
 
     def test_every_page_id_has_matching_reference(self) -> None:
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
-        page_ids = {p["id"] for p in manifest["contributes"]["pages"]}
-        for button in manifest["contributes"]["buttons"]:
+        pages = {p["id"]: p for p in manifest["contributes"]["pages"]}
+        self.assertEqual(pages["wincgists"]["where"], "sidebar")
+        for button in manifest["contributes"].get("buttons", []):
             target = button["command"]
             self.assertTrue(target.startswith("page:qianfanguojin.wincgists."))
-            self.assertIn(target.rsplit(".", 1)[1], page_ids)
+            self.assertIn(target.rsplit(".", 1)[1], pages)
 
     def test_new_feature_menus_and_keybindings_use_plugin_commands(self) -> None:
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))

@@ -45,7 +45,7 @@ python scripts/package.py -o dist --verify
 WincGists 通过 GitHub Releases 分发预构建的纯 Python 运行时包，Winc 0.4.0 会根据当前平台下载并校验 `main.binaries` 后启动。运行时包不包含解释器，目标机器仍需 `python3` 或 `python` 3.10+。
 
 - 推送到 `main`、提交 PR 或手动触发时，CI 运行测试并校验清单；发布任务只在 `v*` 标签或手动触发时运行。
-- 推送与 `plugin.json` 版本一致的标签（如 `v0.3.0`）后，CI 从源码重建六个 `wincgists-<platform>-<arch>.zip`，校验后创建一个 GitHub Release，已存在的 Release 不会被覆盖。
+- 推送与 `plugin.json` 版本一致的标签（如 `v0.3.1`）后，CI 从源码重建六个 `wincgists-<platform>-<arch>.zip`，校验后创建一个 GitHub Release，已存在的 Release 不会被覆盖。
 - 修改源码或 `plugin.json` 后执行 `python scripts/package.py -o dist --update-manifest` 更新清单中的 URL、大小和 SHA-256；不要手工改摘要。
 - 本地就地调试前执行 `python scripts/package.py --extract plugins/wincgists/.winc-bin`；`.winc-bin/` 与 `dist/` 不入库。
 
