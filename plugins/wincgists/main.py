@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""WincGists — a small GitHub Gist browser/editor page for Winc.
+"""WincGists — GitHub Gist browser/editor page for Winc (code plugin).
 
-This is a *code plugin* main process.  It speaks Winc's JSON-RPC 2.0
-"LSP framing" protocol on stdin/stdout (Content-Length headers) and uses
-only the Python standard library, so it runs with the stock python on
+This is a *code plugin* main process. It speaks Winc's Content-Length
+framed JSON-RPC 2.0 protocol on stdin/stdout and uses only the Python
+standard library, so it runs with the stock python on
 PATH (or python3 on Unix).
 
 State lives in this process.  A *page* (``wincgists``) is rendered with
@@ -180,6 +180,52 @@ def _first_line(text: str) -> str:
     return ""
 
 
+def _plain_pick_text(value: Any, limit: int = 200) -> str:
+    """Keep quick-pick text on one line and within Winc's small label limit."""
+    text = " ".join(str(value or "").split())
+    return text[:limit] or "(无描述)"
+
+
+def _point_offset(text: str, point: Any) -> int | None:
+    """Convert Winc's one-based {line, column} point to a Python string offset."""
+    if not isinstance(point, dict):
+        return None
+    line = point.get("line")
+    column = point.get("column")
+    if not isinstance(line, int) or not isinstance(column, int):
+        return None
+    if line < 1 or column < 1:
+        return None
+    starts = [0]
+    for index, char in enumerate(text):
+        if char == "\n":
+            starts.append(index + 1)
+    if line > len(starts):
+        return None
+    return min(starts[line - 1] + column - 1, len(text))
+
+
+def selected_text(editor: dict) -> str:
+    """Return the primary/multi-selection text from a winc/getEditor result."""
+    text = editor.get("text")
+    if not isinstance(text, str):
+        return ""
+    selections = editor.get("selections")
+    if not isinstance(selections, list):
+        return ""
+    parts: list[str] = []
+    for selection in selections:
+        if not isinstance(selection, dict):
+            continue
+        start = _point_offset(text, selection.get("start"))
+        end = _point_offset(text, selection.get("end"))
+        if start is None or end is None:
+            continue
+        if end > start:
+            parts.append(text[start:end])
+    return "\n".join(parts)
+
+
 def normalize_path(path: str) -> str:
     """Comparison key for editor paths on Windows and POSIX alike."""
     value = path
@@ -208,10 +254,15 @@ class RpcError(Exception):
 
 
 class WincRpc:
-    """Content-Length framed JSON-RPC over stdin/stdout (the LSP framing)."""
+    """Content-Length framed JSON-RPC over stdin/stdout.
+
+    Requests own the input stream while a reply is pending. Host
+    notifications are deferred until the outer loop can dispatch them.
+    """
 
     def __init__(self) -> None:
         self._next_id = 0
+        self._queue_lock = threading.Lock()
         self._pending: deque[dict] = deque()
         # The OAuth poller runs on a worker thread and only emits
         # notifications; serialise complete frames so they can never
@@ -270,9 +321,8 @@ class WincRpc:
         rid = self._next_id
         self.send_message({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
         while True:
-            # Read fresh messages only. Notifications that arrive while we
-            # wait are parked in _pending for the main loop; pulling from
-            # _pending here would hand the same notification back forever.
+            # Notifications that arrive while waiting are parked for the
+            # main loop so they are not handed back forever.
             msg = self.read_message()
             if msg is None:
                 raise RpcError("Winc 关闭了 stdin")
@@ -283,8 +333,8 @@ class WincRpc:
                                    err.get("code") if isinstance(err.get("code"), int) else None)
                 return msg.get("result")
             if "id" in msg and "method" in msg:
-                # A host request to us (we never advertise such methods):
-                # reply method-not-found so Winc is not left waiting.
+                # We advertise no host-request handlers; reply so Winc
+                # is not left waiting.
                 self.send_message({
                     "jsonrpc": "2.0", "id": msg.get("id"),
                     "error": {"code": -32601, "message": "Method not found"},
@@ -293,7 +343,8 @@ class WincRpc:
             self._pending.append(msg)
 
     def pop_pending(self) -> dict | None:
-        return self._pending.popleft() if self._pending else None
+        with self._queue_lock:
+            return self._pending.popleft() if self._pending else None
 
 
 # --------------------------------------------------------------------------
@@ -1119,6 +1170,7 @@ class WincGistsApp:
         finally:
             self.loading = False
             self.render()
+            self.update_status()
 
     def open_gist(self, gid: str) -> None:
         summary = next((g for g in self.gists if g.get("id") == gid), None)
@@ -1238,6 +1290,7 @@ class WincGistsApp:
         # rundll32 helper (which makes Edge show an elevated-instance prompt).
         # Fall back to winc/openUrl where the broker path is unavailable.
         self.render()
+        self.update_status()
         opened = open_authorization_page(flow["verification_uri"])
         if not opened:
             try:
@@ -1261,6 +1314,7 @@ class WincGistsApp:
                 self._oauth_flow = None
         self.notice = "已取消 GitHub 登录。"
         self.render()
+        self.update_status()
 
     def action_copy_oauth_code(self) -> None:
         """Copy the active Device Flow user code for quick pasting in GitHub."""
@@ -1277,6 +1331,7 @@ class WincGistsApp:
             self.notice = "无法写入系统剪贴板，请手动选择授权码复制。"
             self.notice_tone = "error"
         self.render()
+        self.update_status()
 
     def action_copy_raw_url(self, index: int) -> None:
         """Copy the GitHub RAW URL of the indexed file in the current Gist."""
@@ -1326,6 +1381,7 @@ class WincGistsApp:
             self.auto_attempted = False
         self.notice = "已退出 WincGists 的 GitHub 登录。"
         self.render()
+        self.update_status()
 
     def _oauth_finish_error(self, flow: dict, code: str, description: str = "") -> None:
         with self._auth_lock:
@@ -1654,20 +1710,9 @@ class WincGistsApp:
             self.loading = False
             self.render()
 
-    def action_new_from_editor(self) -> None:
-        ed = self.get_editor()
-        if ed is None:
-            self.error = "没有可读取的编辑器文档。请先在 Winc 里打开或新建一个文件。"
-            self.render()
-            return
-        text = ed.get("text")
-        if not isinstance(text, str):
-            text = ""
-        if not text.strip():
-            self.error = "当前编辑器是空的，无法用它新建 Gist。"
-            self.render()
-            return
-        description = self.ask_input("新建 Gist — 描述（可留空）", _first_line(text)[:80],
+    def _create_gist_from_text(self, text: str, default_name: str,
+                               default_description: str) -> None:
+        description = self.ask_input("新建 Gist — 描述（可留空）", default_description[:80],
                                      "一句话描述这个 Gist")
         if description is None:
             return
@@ -1681,10 +1726,6 @@ class WincGistsApp:
         )
         if pick is None:
             return
-        p = ed.get("path")
-        default_name = os.path.basename(p) if isinstance(p, str) and p else "snippet.txt"
-        if not default_name:
-            default_name = "snippet.txt"
         name = self.ask_input("新建 Gist — 文件名", default_name, "例如 notes.md")
         if name is None:
             return
@@ -1717,6 +1758,124 @@ class WincGistsApp:
         finally:
             self.loading = False
         self.render()
+
+    def action_new_from_editor(self) -> None:
+        ed = self.get_editor()
+        if ed is None:
+            self.error = "没有可读取的编辑器文档。请先在 Winc 里打开或新建一个文件。"
+            self.render()
+            return
+        text = ed.get("text")
+        if not isinstance(text, str):
+            text = ""
+        if not text.strip():
+            self.error = "当前编辑器是空的，无法用它新建 Gist。"
+            self.render()
+            return
+        p = ed.get("path")
+        default_name = os.path.basename(p) if isinstance(p, str) and p else "snippet.txt"
+        if not default_name:
+            default_name = "snippet.txt"
+        self._create_gist_from_text(text, default_name, _first_line(text))
+
+    def action_new_from_selection(self) -> None:
+        ed = self.get_editor()
+        if ed is None:
+            self.error = "没有可读取的编辑器文档。请先在 Winc 里选中一段文字。"
+            self.render()
+            return
+        text = selected_text(ed)
+        if not text.strip():
+            self.error = "当前没有选中文字。请先选中要保存到 Gist 的内容。"
+            self.render()
+            return
+        path = ed.get("path")
+        if isinstance(path, str) and path:
+            stem, ext = os.path.splitext(os.path.basename(path))
+            default_name = f"{stem or 'selection'}-selection{ext or '.txt'}"
+        else:
+            default_name = "selection.txt"
+        self._create_gist_from_text(text, default_name, _first_line(text))
+
+    def action_quick_open(self) -> None:
+        if not self.get_token():
+            self.error = "请先通过 GitHub 登录或配置 Token。"
+            self.view = "list"
+            self.render()
+            return
+        if not self.loaded:
+            self.reload_gists()
+        if not self.gists:
+            self.error = "没有可打开的 Gist。"
+            self.update_status()
+            self.render()
+            return
+        items: list[dict] = []
+        for gist in self.gists:
+            desc = gist.get("description")
+            files = gist.get("files") or {}
+            names = " ".join(list(files.keys())[:3]) if isinstance(files, dict) else ""
+            label = _plain_pick_text(desc)
+            detail = _plain_pick_text(names or gist.get("id") or "")
+            items.append({
+                "label": label,
+                "detail": detail,
+            })
+        index = self.ask_pick("快速打开 Gist", items, 0)
+        if index is None:
+            return
+        gist = self.gists[index]
+        gid = str(gist.get("id") or "")
+        if not gid:
+            return
+        self.open_gist(gid)
+        if self.view == "detail" and self.current and self._file_items():
+            self.action_open_file(0)
+
+    def update_status(self) -> None:
+        """Publish a compact status-bar item and sidebar badge."""
+        # Never trigger the host's winc/getSecret or OAuth refresh here: this
+        # is only a best-effort status decoration and must not reorder the
+        # page's visible render or turn an idle status repaint into an RPC.
+        cached = self._token if self._token is not UNSET else None
+        has_token = bool(cached) or bool(self._token_kind) or bool(self.settings.get(TOKEN_KEY))
+        with self._auth_lock:
+            if self._oauth_flow is not None:
+                has_token = False
+        if not has_token:
+            text = "Gists —"
+            badge: Any = None
+            tooltip = "WincGists：尚未登录"
+        elif self.error:
+            text = "Gists !"
+            badge = True
+            tooltip = "WincGists：" + self.error[:160]
+        elif self.loading:
+            text = "Gists …"
+            badge = True
+            tooltip = "WincGists：正在加载"
+        elif self.loaded:
+            text = f"Gists {len(self.gists)}"
+            badge = len(self.gists) or None
+            tooltip = f"WincGists：{len(self.gists)} 个 Gist（点击快速打开）"
+        else:
+            text = "Gists"
+            badge = None
+            tooltip = "WincGists：点击快速打开"
+        try:
+            self.rpc.notify("winc/setStatus", {
+                "id": "wincgists",
+                "text": text,
+                "tooltip": tooltip,
+                "align": "left",
+            })
+            self.rpc.notify("winc/setBadge", {
+                "page": PAGE_ID,
+                "badge": badge,
+                "tooltip": tooltip,
+            })
+        except RpcError:
+            pass
 
     # ---- input dispatch -------------------------------------------------
 
@@ -1805,10 +1964,15 @@ class WincGistsApp:
     def on_action(self, name: str) -> None:
         self.notice = None
         self.notice_tone = "success"
-        if name == "new":
+        if name in ("new", "newfromeditor"):
             self.action_new_from_editor()
+        elif name == "newfromselection":
+            self.action_new_from_selection()
+        elif name == "quickopen":
+            self.action_quick_open()
         elif name == "refresh":
             self.reload_gists()
+        self.update_status()
 
     # ---- rendering ------------------------------------------------------
 
@@ -2014,6 +2178,7 @@ class WincGistsApp:
             traceback.print_exc(file=sys.stderr)
             nodes = [h(PLUGIN_NAME), t(f"页面渲染出错：{exc}", tone="error")]
         self.rpc.notify("winc/render", {"page": PAGE_ID, "nodes": nodes})
+        self.update_status()
 
     # ---- main loop ------------------------------------------------------
 
@@ -2032,6 +2197,7 @@ class WincGistsApp:
             self._token = UNSET
             self._token_kind = None
             self._oauth_client = None
+            self.update_status()
             return True
         if method == "winc/settingsChanged":
             old = self.settings
@@ -2058,6 +2224,7 @@ class WincGistsApp:
                     self.reload_gists()
                     return True
             self.render()
+            self.update_status()
             return True
         if method == "winc/pageOpened":
             tab = params.get("tab")
@@ -2069,6 +2236,7 @@ class WincGistsApp:
                     self.reload_gists()
                     return True
             self.render()
+            self.update_status()
             return True
         if method == "winc/pageClosed":
             tab = params.get("tab")
@@ -2079,6 +2247,9 @@ class WincGistsApp:
             nid = params.get("id")
             if isinstance(nid, str):
                 self.on_click(nid)
+            return True
+        if method == "winc/statusClicked":
+            self.action_quick_open()
             return True
         if method == "winc/action":
             name = params.get("action")

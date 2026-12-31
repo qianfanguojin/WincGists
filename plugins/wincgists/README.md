@@ -10,6 +10,8 @@
 - 详情：查看 Gist 的全部文件，一键在 Winc 编辑器标签中打开某个文件；每个文件旁有「复制 RAW 链接」，一键把 GitHub API 返回的该文件 `raw_url` 写入剪贴板
 - 编辑：打开的是本地缓存副本；修改并保存后，回到 WincGists 点「保存当前编辑器」把全文 PATCH 回去
 - 新建：用当前编辑器的内容创建新 Gist（可填描述、选公开/私密、文件名）
+- 快速操作：`Ctrl+Alt+O`（或点击状态栏 `Gists N`）打开原生快速选择，筛选并进入 Gist；编辑器右键可「用当前文件新建 Gist」，选中文本后用 `Ctrl+Alt+Shift+N` 把选区另存为新的 Gist；`Ctrl+Alt+G` 打开侧栏页面
+- 状态反馈：状态栏显示 `Gists N` / `Gists !` / `Gists …`，侧栏图标同步显示数量或提醒徽标
 - 管理：向 Gist 添加当前编辑器为新文件、删除文件、Fork、删除 Gist
 - 支持 GitHub Enterprise：把设置 `apiBase` 改成 `https://HOSTNAME/api/v3`
 
@@ -42,14 +44,21 @@ OAuth App 的公开 Client ID 已内置在 `main.py` 的 `GITHUB_CLIENT_ID` 中�
 
 ## 安装与兼容性
 
-> **预发布状态：等待 Winc 正式版支持 `type: "code"` 插件。** 当前稳定版 Winc 0.3.1030 只接受声明式（`declarative`）插件，无法运行 WincGists。Winc `dev` 分支已包含 code plugin 支持；待该能力进入正式版本后，本插件才会更新兼容版本下限并正式发布。
+> **兼容性：需要 Winc 0.4.0 或更高版本。** Winc 0.4.0 已正式支持 `type: "code"` 插件；0.3.1030 及更早版本无法运行 WincGists。
 
-在包含 code plugin 支持的 Winc 构建上：
+WincGists 只用 Python 标准库，没有编译产物。GitHub Release 中为每个支持的系统和架构提供 `wincgists-<platform>-<arch>.zip`（`macos`、`linux`、`windows` × `arm64`、`x64`）；六个包内容相同，都是可复现构建的 `main.py`。这些 ZIP 是交给 Winc 的运行时包，不是包含 `plugin.json` 的完整插件包，也不是自带解释器的独立可执行文件。
 
-1. 从本仓库获取插件：Git 安装时选择仓库的 `plugins/wincgists/` 目录，或下载 Release ZIP 后在 Winc 的「Add Plugin」中导入。
-2. 确认系统 `PATH` 中有 `python3` 或 `python`（3.10+），因为 `main.command` 由 Winc 直接启动进程。
-3. 按 Winc 的插件授权提示确认进程和文件权限。
-4. 在 Winc 侧栏点 **WincGists** 图标，再点「通过 GitHub 登录」，在浏览器里用 GitHub 账号授权。
+### 通过 Winc Registry 安装
+
+收录到 Winc Registry 后，可在 Winc 的插件页面搜索 **WincGists** 安装。Winc 读取 `plugin.json` 的 `main.binaries`，下载当前系统和架构的 ZIP，核对字节数与 SHA-256 后解压到插件目录的 `.winc-bin/`，再按 `main.command` 启动 `.winc-bin/main.py`。
+
+### 从 Git、ZIP 或本地源码运行
+
+1. **系统 Python：**确认 `PATH` 中有 `python3` 或 `python`（3.10+）。Release 运行时包仍由该解释器执行，插件不会下载或捆绑 Python。
+2. **从 Git / ZIP 安装：**Winc 0.4.0 会从 `main.binaries` 下载对应的 GitHub Release 运行时包，因此仓库必须先发布与 `plugin.json` 版本一致的 Release（如 `v0.3.0`）。
+3. **本地就地调试：**就地加载文件夹时 Winc 不会下载 `main.binaries`。先在仓库根目录执行 `python scripts/package.py --extract plugins/wincgists/.winc-bin`，再把 `plugins/wincgists/` 加载到 Winc；`.winc-bin/` 是已忽略的构建产物。
+4. **授权：**按 Winc 的插件授权提示确认进程和文件权限。Winc 0.4.0 还会单独请求一次 **代码插件启动权限**（`codeActivation`，绑定启动命令和自动打开规则）：在通知里点「允许」。若设置页只显示插件“已开启”，但诊断仍提示 `main: 权限未覆盖`、菜单命令“既不是内置命令，也不是已开启插件的命令”，通常就是这一步尚未批准；关闭再开启 WincGists，或重新打开 Winc，让授权通知再次出现后点「允许」。这些诊断在授权前可能具有误导性，不代表清单语法或启动命令有误。
+5. **登录：**授权完成后，在 Winc 侧栏点 **WincGists** 图标，再点「通过 GitHub 登录」，在浏览器里用 GitHub 账号授权。
 
 `apiBase` 默认为 `https://api.github.com`。自签企业版请自行确保系统信任其证书。非 GitHub.com 的 apiBase 默认把 OAuth 端点推导为同源的根地址（如 `https://HOSTNAME/login/device/code`）。
 
@@ -64,7 +73,8 @@ OAuth App 的公开 Client ID 已内置在 `main.py` 的 `GITHUB_CLIENT_ID` 中�
 | 搜索 | 列表页「搜索」→ 输入描述/文件名片段；留空清除 |
 | 看 Gist 文件 | 点 Gist 卡片进入详情 |
 | 打开文件编辑 | 直接点文件卡片在 Winc 中打开 → 在编辑器里编辑并 Ctrl+S → 回 WincGists 点「保存当前编辑器」 |
-| 新建 Gist | 列表页「新建 Gist」→ 描述 → 可见性 → 文件名 → 创建 |
+| 新建 Gist | 列表页「新建 Gist」或编辑器菜单「用当前文件新建 Gist」→ 描述 → 可见性 → 文件名 → 创建；选中文字后可用选区菜单/快捷键另存 |
+| 快速打开 | `Ctrl+Alt+O`，或点击状态栏/侧栏图标上的 Gists 状态 |
 | 添加文件 | 详情页「更多操作」→「添加当前编辑器为新文件」 |
 | 删除文件 | 详情页「更多操作」→ 对应文件的「删除」→ 确认 |
 | Fork / 删除 Gist | 详情页「更多操作」→ 对应按钮（删除不可恢复） |
@@ -81,12 +91,18 @@ OAuth App 的公开 Client ID 已内置在 `main.py` 的 `GITHUB_CLIENT_ID` 中�
 {"kind": "file", "scope": "all"}
 ```
 
-`main.command` 按平台启动：Windows 用 `python ${plugin:dir}/main.py`，其他平台默认 `python3 ${plugin:dir}/main.py`。`winc/openFile` 要求 `file` 权限；Gist 缓存位于工作区之外，所以申请 `{"kind": "file", "scope": "all"}`。代码只写 `AppData\LocalLow\WincGists` 下的缓存与凭据目录，但该 Winc 权限本身允许插件请求读写工作区外文件，属于较宽的授权；不申请 `edit` 权限，也不修改工作区文件。若不接受该权限范围，需要改成工作区内缓存方案（当前未实现）。
+`main.command` 按平台启动：Windows 用 `python ${plugin:dir}/.winc-bin/main.py`，其他平台默认 `python3 ${plugin:dir}/.winc-bin/main.py`。`winc/openFile` 要求 `file` 权限；Gist 缓存位于工作区之外，所以申请 `{"kind": "file", "scope": "all"}`。代码只写 `AppData\LocalLow\WincGists` 下的缓存与凭据目录，但该 Winc 权限本身允许插件请求读写工作区外文件，属于较宽的授权；不申请 `edit` 权限，也不修改工作区文件。若不接受该权限范围，需要改成工作区内缓存方案（当前未实现）。
 
 设置项：
 
 - `githubToken` — secret 类型，备选 PAT，通过 `winc/getSecret` 读取。
 - `apiBase` — 字符串，默认 `https://api.github.com`。
+
+## 数据与隐私
+
+- **读取：**仅从 `apiBase`（默认 GitHub REST API）读取当前登录账号的 Gist 列表、描述、文件内容和 `raw_url`；读取本机保存的 OAuth 凭据和插件缓存；只有在你主动执行「用当前文件新建 Gist」「将选区保存为新 Gist」「添加当前编辑器为新文件」或「保存当前编辑器」时，才通过 `winc/getEditor` 读取对应的编辑器内容。
+- **发送：**OAuth Device Flow 请求、Gist 查询、创建、编辑、删除、Fork 请求以及 `Authorization` 凭据只发送到 `apiBase` 对应的主机；企业版地址由你配置。插件不包含遥测，不向其他第三方服务发送数据。
+- **保存在本机：**OAuth access/refresh token 保存在 `AppData\LocalLow\WincGists\oauth.json`（Windows，DPAPI 加密）或 `~/.config/winc-gists/oauth.json`（其他系统，0600）；Gist 缓存保存在对应 LocalLow/XDG 缓存目录。`githubToken` 由 Winc 的 secret 设置管理，插件只通过 `winc/getSecret` 读取。剪贴板只在点击「复制授权码」或「复制 RAW 链接」时写入。GitHub 账号侧保留的授权和 Gist 数据遵循 GitHub 自身政策；退出登录只清理本机凭据，不撤销 GitHub 端 token。
 
 ## 实现要点
 
@@ -98,6 +114,7 @@ OAuth App 的公开 Client ID 已内置在 `main.py` 的 `GITHUB_CLIENT_ID` 中�
 - OAuth 在后台线程轮询，RPC 写出用锁串行化完整帧；主线程继续处理 Winc 事件和取消操作。
 - 只用 Python 标准库（`urllib.request`、`ctypes`/Windows DPAPI、`threading`），无第三方依赖。
 - 页面由节点组成：`heading`、`text`、`separator`、`button`、`link`、`code`、`box`（卡片/行）。
+- 发布：`scripts/package.py` 固定时间戳、权限、条目顺序和存储方式，生成跨平台一致的 ZIP；`.github/workflows/release.yml` 在 Ubuntu 上从源码测试、重新构建并校验 `main.binaries`，推送 `v*` 标签（或手动触发）后创建 GitHub Release 并上传六个运行时包。
 
 ## 开发与自检
 
@@ -107,7 +124,17 @@ python -m py_compile main.py
 python -W error::ResourceWarning -m unittest discover -s tests -v
 ```
 
-测试全部离线，不访问真实 GitHub：覆盖节点构造、缓存文件名清理、列表搜索/详情页简洁布局与「更多操作」展开、打开文件时保留未上传的本地缓存修改、事件分发、RPC 分帧与请求等待、`winc/openFile` 通知路径、回写时拒绝无关编辑器/其他 Gist；OAuth 部分使用本地假 HTTP 服务器验证 Device Flow 请求字段、`authorization_pending` / `slow_down` / 成功 / HTTP 5xx、DPAPI 加密落盘与清除、刷新、401 自动刷新重试一次、拒绝授权、取消轮询、低完整性可写目录选择与保存失败时保留会话内 token，以及子进程真实驱动 `main.py` stdin/stdout 的集成用例。浏览器启动部分验证 WinRT 启动脚本的编码与 URL 转义、非 Windows 平台不调用子进程、失败时回退 `winc/openUrl`，登录动作成功调起系统浏览器时不重复发送 `winc/openUrl`。复制相关用例验证授权码与「复制授权码」按钮相邻渲染、复制当前一次性用户码、失败提示；详情页为每个含 `raw_url` 的文件显示「复制 RAW 链接」，按文件名排序后的索引复制对应 `raw_url`，缺链接/剪贴板失败/索引失效时给出错误提示。当前结果：66 tests OK。
+在仓库根目录执行发布打包与打包测试：
+
+```powershell
+python scripts/package.py -o dist --update-manifest
+python scripts/package.py -o dist --verify
+python -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
+修改 `main.py` 或 `plugin.json` 后须重新运行 `--update-manifest`，使 Release URL、大小和 SHA-256 与源码一致；CI 的 `--verify` 会拒绝不一致的清单。
+
+测试全部离线，不访问真实 GitHub：76 个插件测试覆盖节点构造、缓存文件名清理、列表搜索/详情页简洁布局与「更多操作」展开、打开文件时保留未上传的本地缓存修改、事件分发、RPC 分帧与请求等待、`winc/openFile` 通知路径、回写时拒绝无关编辑器/其他 Gist；OAuth 部分使用本地假 HTTP 服务器验证 Device Flow 请求字段、`authorization_pending` / `slow_down` / 成功 / HTTP 5xx、DPAPI 加密落盘与清除、刷新、401 自动刷新重试一次、拒绝授权、取消轮询、低完整性可写目录选择与保存失败时保留会话内 token，以及子进程真实驱动 `main.py` stdin/stdout 的集成用例。浏览器启动部分验证 WinRT 启动脚本的编码与 URL 转义、非 Windows 平台不调用子进程、失败时回退 `winc/openUrl`，登录动作成功调起系统浏览器时不重复发送 `winc/openUrl`。复制相关用例验证授权码与「复制授权码」按钮相邻渲染、复制当前一次性用户码、失败提示；详情页为每个含 `raw_url` 的文件显示「复制 RAW 链接」，按文件名排序后的索引复制对应 `raw_url`，缺链接/剪贴板失败/索引失效时给出错误提示。另有 5 个打包测试覆盖确定性 ZIP、清单 URL/大小/摘要、`.winc-bin` 启动命令和解压内容。当前结果：**76 个插件测试 + 5 个打包测试，共 81 tests OK**。
 
 ## 限制
 
@@ -119,4 +146,4 @@ python -W error::ResourceWarning -m unittest discover -s tests -v
 - 「退出 GitHub 登录」不会调用 GitHub token 撤销端点；需要撤销请到 GitHub 设置中操作。
 - 仅在 Windows 上使用 DPAPI 加密凭据；其他系统使用 0600 文件作为标准库限制下的折中。
 - 未实现 Gist 历史版本、评论、多选批量操作等 VS Code GistPad 的完整功能。
-- 需要带 code plugin 支持的 Winc 构建（dev 分支源码），当前已发布的 0.3.1030 不可用。
+- 需要 Winc 0.4.0 或更高版本；0.3.1030 及更早版本不可用。

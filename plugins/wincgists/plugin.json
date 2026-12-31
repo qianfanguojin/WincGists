@@ -5,9 +5,18 @@
   "id": "qianfanguojin.wincgists",
   "name": "WincGists",
   "description": "在 Winc 侧栏中通过 GitHub 登录，浏览、搜索和编辑 GitHub Gist。",
-  "version": "0.2.0",
-  "winc": ">=0.3.1030",
+  "version": "0.3.0",
+  "winc": ">=0.4.0",
   "license": "MIT",
+  "categories": [
+    "snippets",
+    "tools"
+  ],
+  "platforms": [
+    "macos",
+    "linux",
+    "windows"
+  ],
   "permissions": [
     {
       "kind": "process",
@@ -24,8 +33,45 @@
   ],
   "main": {
     "command": {
-      "default": "python3 ${plugin:dir}/main.py",
-      "windows": "python ${plugin:dir}/main.py"
+      "default": "python3 ${plugin:dir}/.winc-bin/main.py",
+      "windows": "python ${plugin:dir}/.winc-bin/main.py"
+    },
+    "platforms": [
+      "macos",
+      "linux",
+      "windows"
+    ],
+    "binaries": {
+      "macos-arm64": {
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.0/wincgists-macos-arm64.zip",
+        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
+        "size": 93796
+      },
+      "macos-x64": {
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.0/wincgists-macos-x64.zip",
+        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
+        "size": 93796
+      },
+      "linux-arm64": {
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.0/wincgists-linux-arm64.zip",
+        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
+        "size": 93796
+      },
+      "linux-x64": {
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.0/wincgists-linux-x64.zip",
+        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
+        "size": 93796
+      },
+      "windows-arm64": {
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.0/wincgists-windows-arm64.zip",
+        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
+        "size": 93796
+      },
+      "windows-x64": {
+        "url": "https://github.com/qianfanguojin/WincGists/releases/download/v0.3.0/wincgists-windows-x64.zip",
+        "sha256": "1271a96bffa74a99603cb5114672ebd42d240ae120f1aec331e63eed485a7160",
+        "size": 93796
+      }
     }
   },
   "contributes": {
@@ -59,14 +105,39 @@
         "icon": "winc:layers"
       }
     ],
+    "menus": [
+      {
+        "command": "main:qianfanguojin.wincgists.quickopen",
+        "where": ["editor", "tab"],
+        "title": "WincGists: 快速打开 Gist"
+      },
+      {
+        "command": "main:qianfanguojin.wincgists.newfromeditor",
+        "where": ["editor"],
+        "title": "WincGists: 用当前文件新建 Gist"
+      },
+      {
+        "command": "main:qianfanguojin.wincgists.newfromselection",
+        "where": ["selection"],
+        "title": "WincGists: 将选区保存为新 Gist"
+      }
+    ],
     "keybindings": [
       {
         "key": "ctrl+alt+g",
         "command": "page:qianfanguojin.wincgists.wincgists"
       },
       {
+        "key": "ctrl+alt+o",
+        "command": "main:qianfanguojin.wincgists.quickopen"
+      },
+      {
         "key": "ctrl+alt+shift+g",
         "command": "main:qianfanguojin.wincgists.new"
+      },
+      {
+        "key": "ctrl+alt+shift+n",
+        "command": "main:qianfanguojin.wincgists.newfromselection"
       }
     ]
   }

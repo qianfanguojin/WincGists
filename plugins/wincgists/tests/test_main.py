@@ -92,6 +92,31 @@ class NodeHelperTests(unittest.TestCase):
         self.assertEqual(block["language"], "python")
 
 
+class SelectionTests(unittest.TestCase):
+    def test_selected_text_handles_single_and_multiple_selections(self) -> None:
+        editor = {
+            "text": "alpha\nbeta\ngamma",
+            "selections": [
+                {"start": {"line": 2, "column": 1}, "end": {"line": 2, "column": 3}},
+                {"start": {"line": 1, "column": 1}, "end": {"line": 1, "column": 6}},
+            ],
+        }
+        self.assertEqual(wg.selected_text(editor), "be\nalpha")
+
+    def test_selected_text_clamps_and_ignores_carets(self) -> None:
+        editor = {
+            "text": "one\ntwo",
+            "selections": [
+                {"start": {"line": 2, "column": 2}, "end": {"line": 2, "column": 2}},
+                {"start": {"line": 1, "column": 1}, "end": {"line": 9, "column": 1}},
+            ],
+        }
+        self.assertEqual(wg.selected_text(editor), "")
+
+    def test_selected_text_without_full_text_returns_empty(self) -> None:
+        self.assertEqual(wg.selected_text({"selections": []}), "")
+
+
 class CacheNameTests(unittest.TestCase):
     def test_normal_name_survives(self) -> None:
         self.assertEqual(wg.safe_cache_name("notes.md"), "notes.md")
@@ -349,7 +374,8 @@ class RenderTests(unittest.TestCase):
         copied.assert_called_once_with("https://gist.githubusercontent.com/u/abc/raw/a.txt")
         self.assertIn("已复制 a.txt 的 RAW 链接", app.notice or "")
         self.assertEqual(app.notice_tone, "success")
-        rendered = json.dumps(app.rpc.sent[-1][1]["nodes"], ensure_ascii=False)
+        renders = [p for m, p in app.rpc.sent if m == "winc/render"]
+        rendered = json.dumps(renders[-1]["nodes"], ensure_ascii=False)
         self.assertIn("已复制 a.txt 的 RAW 链接", rendered)
 
     def test_copy_raw_link_handles_missing_url_or_clipboard_failure(self) -> None:
@@ -432,6 +458,78 @@ class DispatchTests(unittest.TestCase):
                 path.parent.rmdir()
             except OSError:
                 pass
+
+    def test_new_from_selection_creates_gist_with_selected_text(self) -> None:
+        app = wg.WincGistsApp()
+        app.rpc = FakeRpc()
+        app.get_editor = lambda: {  # type: ignore[method-assign]
+            "path": r"C:\work\notes.md",
+            "text": "alpha\nbeta\ngamma",
+            "selections": [
+                {"start": {"line": 2, "column": 1}, "end": {"line": 2, "column": 3}},
+            ],
+        }
+        app.ask_input = mock.Mock(side_effect=["desc", "beta.txt"])  # type: ignore[method-assign]
+        app.ask_pick = mock.Mock(return_value=0)  # type: ignore[method-assign]
+        calls: list[tuple] = []
+
+        def api(url, method="GET", payload=None):
+            calls.append((url, method, payload))
+            return {"id": "new-id", "files": {"beta.txt": {"content": "be"}}}
+
+        app.api = api  # type: ignore[method-assign]
+        app.reload_gists = lambda: None  # type: ignore[method-assign]
+        app.action_new_from_selection()
+        self.assertEqual(calls, [("/gists", "POST", {
+            "description": "desc",
+            "public": False,
+            "files": {"beta.txt": {"content": "be"}},
+        })])
+        self.assertEqual(app.current_id, "new-id")
+        self.assertEqual(app.notice, "Gist 已创建。")
+
+    def test_quick_open_picks_and_opens_gist(self) -> None:
+        app = wg.WincGistsApp()
+        app.get_token = lambda **_: "x"  # type: ignore[method-assign]
+        app.loaded = True
+        app.gists = [{"id": "g1", "description": "one", "files": {"a.txt": {}}}]
+        app.ask_pick = mock.Mock(return_value=0)  # type: ignore[method-assign]
+        opened: list[str] = []
+        app.open_gist = lambda gid: opened.append(gid)  # type: ignore[method-assign]
+        app.action_quick_open()
+        self.assertEqual(opened, ["g1"])
+
+    def test_status_item_reports_gist_count(self) -> None:
+        app = wg.WincGistsApp()
+        app.rpc = FakeRpc()
+        app._token = "x"
+        app.loaded = True
+        app.gists = [{"id": "1"}, {"id": "2"}, {"id": "3"}]
+        app.update_status()
+        status = [p for m, p in app.rpc.sent if m == "winc/setStatus"]
+        badge = [p for m, p in app.rpc.sent if m == "winc/setBadge"]
+        self.assertEqual(status[0]["text"], "Gists 3")
+        self.assertEqual(status[0]["align"], "left")
+        self.assertEqual(badge[0]["badge"], 3)
+
+    def test_quick_open_clips_multiline_labels(self) -> None:
+        app = wg.WincGistsApp()
+        app.get_token = lambda **_: "x"  # type: ignore[method-assign]
+        app.loaded = True
+        app.gists = [{"id": "g1", "description": "line1\n" + "x" * 300,
+                     "files": {"a.txt": {}}}]
+        app.ask_pick = mock.Mock(return_value=None)  # type: ignore[method-assign]
+        app.action_quick_open()
+        items = app.ask_pick.call_args.args[1]
+        self.assertNotIn("\n", items[0]["label"])
+        self.assertLessEqual(len(items[0]["label"]), 200)
+
+    def test_status_click_opens_quick_picker(self) -> None:
+        app = wg.WincGistsApp()
+        called: list[bool] = []
+        app.action_quick_open = lambda: called.append(True)  # type: ignore[method-assign]
+        self.assertTrue(app.handle("winc/statusClicked", {"id": "wincgists"}))
+        self.assertEqual(called, [True])
 
     def test_unknown_method_ignored(self) -> None:
         self.assertTrue(wg.WincGistsApp().handle("winc/whatever", {}))
@@ -552,6 +650,8 @@ class ManifestTests(unittest.TestCase):
         self.assertIn({"kind": "process", "command": "python3"}, permissions)
         self.assertIn("windows", manifest["main"]["command"])
         self.assertIn("main.py", manifest["main"]["command"]["windows"])
+        self.assertIn("python", manifest["main"]["command"]["default"])
+        self.assertIn("main.py", manifest["main"]["command"]["default"])
 
     def test_every_page_id_has_matching_reference(self) -> None:
         manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
@@ -560,6 +660,21 @@ class ManifestTests(unittest.TestCase):
             target = button["command"]
             self.assertTrue(target.startswith("page:qianfanguojin.wincgists."))
             self.assertIn(target.rsplit(".", 1)[1], page_ids)
+
+    def test_new_feature_menus_and_keybindings_use_plugin_commands(self) -> None:
+        manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
+        menus = manifest["contributes"]["menus"]
+        commands = {m["command"] for m in menus}
+        for command in commands:
+            self.assertTrue(command.startswith("main:qianfanguojin.wincgists."))
+        self.assertIn("main:qianfanguojin.wincgists.quickopen", commands)
+        self.assertIn("main:qianfanguojin.wincgists.newfromselection", commands)
+        self.assertTrue(all(isinstance(m["where"], list) for m in menus))
+        self.assertIn("tab", next(m["where"] for m in menus
+                                if m["command"] == "main:qianfanguojin.wincgists.quickopen"))
+        keys = {k["key"]: k["command"] for k in manifest["contributes"]["keybindings"]}
+        self.assertEqual(keys["ctrl+alt+o"], "main:qianfanguojin.wincgists.quickopen")
+        self.assertEqual(keys["ctrl+alt+shift+n"], "main:qianfanguojin.wincgists.newfromselection")
 
 
 # ---------------------------------------------------------------------------
@@ -886,9 +1001,13 @@ class AppOAuthTests(unittest.TestCase):
         self.assertEqual(fake.poll_calls, ["dev-123", "dev-123", "dev-123"])
         self.assertEqual(fake.login_tokens, ["gho_access"])
         methods = [m for m, _ in app.rpc.sent]
-        self.assertEqual(methods[:2], ["winc/render", "winc/openUrl"])
-        self.assertEqual(app.rpc.sent[1][1], {"url": "https://github.com/login/device"})
-        first_nodes = json.dumps(app.rpc.sent[0][1]["nodes"], ensure_ascii=False)
+        self.assertIn("winc/render", methods)
+        self.assertIn("winc/openUrl", methods)
+        render_index = methods.index("winc/render")
+        open_index = methods.index("winc/openUrl")
+        self.assertLess(render_index, open_index)
+        self.assertEqual(app.rpc.sent[open_index][1], {"url": "https://github.com/login/device"})
+        first_nodes = json.dumps(app.rpc.sent[render_index][1]["nodes"], ensure_ascii=False)
         self.assertIn("ABCD-1234", first_nodes)
         self.assertIn("通过 GitHub 登录", first_nodes)
         self.assertIn("nav:oauth_cancel", first_nodes)
@@ -930,7 +1049,8 @@ class AppOAuthTests(unittest.TestCase):
             self.wait_until(lambda: app._oauth_flow is None)
         opened.assert_called_once_with("https://github.com/login/device")
         methods = [method for method, _ in app.rpc.sent]
-        self.assertEqual(methods[0], "winc/render")
+        self.assertIn("winc/render", methods)
+        self.assertIn("winc/setStatus", methods)
         self.assertNotIn("winc/openUrl", methods)
         self.assertEqual(self.reloads, [])
         self.assertIsNone(app._token_kind)
@@ -945,7 +1065,8 @@ class AppOAuthTests(unittest.TestCase):
             copied.assert_called_once_with("ABCD-1234")
             self.assertIn("已复制", app.notice or "")
             self.assertEqual(app.notice_tone, "success")
-            rendered = json.dumps(app.rpc.sent[-1][1]["nodes"], ensure_ascii=False)
+            render_events = [params for method, params in app.rpc.sent if method == "winc/render"]
+            rendered = json.dumps(render_events[-1]["nodes"], ensure_ascii=False)
             self.assertIn("授权码已复制", rendered)
             self.assertIn("nav:copy_oauth_code", rendered)
         finally:
