@@ -550,7 +550,7 @@ class BrowserOpenTests(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(
             argv[:5],
-            [r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            [wg.os.path.join(r"C:\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
              "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass"],
         )
         self.assertEqual(argv[5], "-EncodedCommand")
@@ -795,9 +795,13 @@ class OAuthTokenStoreTests(unittest.TestCase):
             "USERPROFILE": r"C:\Users\demo",
         }
         with mock.patch.object(wg.os, "name", "nt"), mock.patch.dict(wg.os.environ, env, clear=False):
-            expected = Path(r"C:\Users\demo") / "AppData" / "LocalLow" / "WincGists"
-            self.assertEqual(wg.default_token_path(), expected / "oauth.json")
-            self.assertEqual(wg.default_cache_root(), expected / "cache")
+            # Path() follows the host OS even when os.name is mocked; compare
+            # normalized strings so this Windows-layout assertion also runs on
+            # the Linux CI runner.
+            expected = r"C:\Users\demo\AppData\LocalLow\WincGists"
+            normalize = lambda value: str(value).replace("\\", "/")
+            self.assertEqual(normalize(wg.default_token_path()), expected.replace("\\", "/") + "/oauth.json")
+            self.assertEqual(normalize(wg.default_cache_root()), expected.replace("\\", "/") + "/cache")
 
     def test_test_override_keeps_state_inside_override_directory(self) -> None:
         override = Path(os.environ["WINC_GISTS_CONFIG_DIR"])
