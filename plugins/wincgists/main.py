@@ -33,6 +33,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import deque
+from datetime import datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any
 
@@ -42,13 +43,15 @@ from typing import Any
 
 PAGE_ID = "wincgists"
 PLUGIN_NAME = "WincGists"
-PLUGIN_VERSION = "0.3.2"
+PLUGIN_VERSION = "0.3.3"
 TOKEN_KEY = "githubToken"
 API_BASE_KEY = "apiBase"
+AUTO_SYNC_KEY = "autoSyncOnSave"
 DEFAULT_API_BASE = "https://api.github.com"
 REQUEST_TIMEOUT = 20.0
 MAX_GISTS = 100
 MAX_FILE_BYTES = 20 * 1024 * 1024
+DETAIL_PREFETCH_WORKERS = 4
 CACHE_META_NAME = ".wincgists.json"
 UNSET = object()
 
@@ -72,8 +75,205 @@ HELP_TEXT = (
     "• 列表：刷新 / 搜索 / 新建 Gist。\n"
     "• 点一个 Gist 进入详情，可看到它的所有文件。\n"
     "• 点击文件卡片会把文件写到本地缓存并在 Winc 编辑器中打开。\n"
-    "• 编辑完回到 WincGists，点「保存当前编辑器」。"
+    "• 在编辑器里编辑后按 Ctrl+S 保存，会自动同步回 GitHub；"
+    "也可回到 WincGists 点「立即同步 / 重试同步」。"
 )
+
+# state -> (label, text tone) shown in the persistent sync status block.
+SYNC_LABELS = {
+    "pending": ("等待同步", "info"),
+    "syncing": ("正在同步…", "info"),
+    "synced": ("已同步到 GitHub", "success"),
+    "conflict": ("远端已修改，等待处理", "warning"),
+    "error": ("同步失败", "error"),
+    "blocked": ("只读，未同步", "warning"),
+    "local": ("仅保存到本地", "warning"),
+    "unsynced": ("未同步", "warning"),
+}
+
+# state -> (mark, label) shown in the editor status bar after a save.
+SYNC_STATUS_BAR = {
+    "pending": ("…", "等待同步"),
+    "syncing": ("…", "正在保存"),
+    "synced": ("✓", "已保存到云端"),
+    "conflict": ("!", "云端有冲突"),
+    "error": ("✗", "保存失败"),
+    "blocked": ("!", "只读未上传"),
+    "local": ("•", "仅保存到本地"),
+    "unsynced": ("•", "未同步"),
+}
+# winc/setStatus cuts longer text itself; keep the mark and state readable.
+STATUS_BAR_TEXT_LIMIT = 48
+
+
+def _status_clock(at: Any, pattern: str = "%H:%M") -> str:
+    """Format a sync record timestamp as local time, or '' when unusable."""
+    try:
+        return time.strftime(pattern, time.localtime(float(at)))
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+_WEEKDAYS_ZH = ("一", "二", "三", "四", "五", "六", "日")
+
+
+def _parse_gist_time(value: Any) -> datetime | None:
+    """Parse a GitHub ISO-8601 timestamp into an aware datetime.
+
+    Naive date-times are treated as UTC (how GitHub emits them); a bare
+    calendar date without a time of day returns ``None``.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    iso = raw[:-1] + "+00:00" if raw[-1:] in ("Z", "z") else raw
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        if "T" not in raw and " " not in raw:
+            return None
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _format_gist_time(value: Any, *, tz: tzinfo | None = None) -> str:
+    """Render a GitHub ISO-8601 timestamp as ``YYYY-MM-DD HH:MM:SS``.
+
+    GitHub returns ``updated_at`` in UTC (for example
+    ``2026-12-25T01:00:00Z``); the UI converts it to local wall-clock time
+    (or to ``tz`` when given) so the displayed seconds match the user's
+    clock.  Unparseable values fall back to the raw text cut to seconds.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = _parse_gist_time(raw)
+    if parsed is None:
+        if "T" not in raw and " " not in raw:
+            return raw
+        return raw[:19].replace("T", " ")
+    try:
+        parsed = parsed.astimezone(tz) if tz is not None else parsed.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return raw[:19].replace("T", " ")
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _format_gist_relative_time(value: Any, *, now: datetime | None = None,
+                               tz: tzinfo | None = None) -> str:
+    """Compact GitHub-style timestamp for the Gist list.
+
+    Today / yesterday / the last week show a relative label plus local
+    ``HH:MM:SS`` (``今天 23:13:05``, ``昨天 23:58:00``,
+    ``上周日 20:48:00``); older entries show just the local date
+    (``2026-12-13``) like GitHub's Gist list.  ``now`` and ``tz`` exist for
+    deterministic tests.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = _parse_gist_time(raw)
+    if parsed is None:
+        return _format_gist_time(raw)
+    try:
+        if tz is not None:
+            local_dt = parsed.astimezone(tz)
+            base_now = now if now is not None else datetime.now(timezone.utc)
+            if base_now.tzinfo is None:
+                base_now = base_now.replace(tzinfo=tz)
+            now_local = base_now.astimezone(tz)
+        else:
+            local_dt = parsed.astimezone()
+            base_now = now if now is not None else datetime.now(timezone.utc)
+            if base_now.tzinfo is None:
+                base_now = base_now.astimezone()
+            now_local = base_now.astimezone()
+    except (ValueError, OverflowError, OSError):
+        return _format_gist_time(raw, tz=tz)
+    days = (now_local.date() - local_dt.date()).days
+    clock = local_dt.strftime("%H:%M:%S")
+    if days == 0:
+        return f"今天 {clock}"
+    if days == 1:
+        return f"昨天 {clock}"
+    if 2 <= days <= 6:
+        return f"上周{_WEEKDAYS_ZH[local_dt.weekday()]} {clock}"
+    return local_dt.strftime("%Y-%m-%d")
+
+
+def _sync_status_bar_label(rec: dict) -> tuple[str, str]:
+    state = str(rec.get("state") or "")
+    mark, label = SYNC_STATUS_BAR.get(state, ("•", state or "同步"))
+    if state == "synced" and str(rec.get("message") or "").startswith("已放弃本地修改"):
+        # Discarding local edits restores the remote file; nothing was saved
+        # to the cloud, so do not claim that in the status bar.
+        return "•", "已恢复云端版本"
+    return mark, label
+
+
+def _sync_status_bar_text(rec: dict) -> str:
+    """One-line status-bar text for a sync record (at most 48 characters)."""
+    state = str(rec.get("state") or "")
+    mark, label = _sync_status_bar_label(rec)
+    name = " ".join(str(rec.get("name") or "").split())
+    prefix = f"WinGists {mark} {label}"
+    tail_parts: list[str] = []
+    if name:
+        tail_parts.append(name)
+    if state not in ("pending", "syncing"):
+        clock = _status_clock(rec.get("at"))
+        if clock:
+            tail_parts.append(clock)
+    tail = " · ".join(tail_parts)
+    if tail:
+        room = STATUS_BAR_TEXT_LIMIT - len(prefix) - len(" · ")
+        if len(tail) > room:
+            tail = (tail[: max(0, room - 1)].rstrip() + "…") if room > 1 else ""
+        if tail:
+            return prefix + " · " + tail
+    return prefix[:STATUS_BAR_TEXT_LIMIT]
+
+
+def _sync_status_bar_tooltip(rec: dict) -> str:
+    """Hover text with the full file name, time and sync message.
+
+    Winc already prefixes the status item's tooltip with the plugin name
+    (``WincGists: …``), so this text must not repeat it.  A plain successful
+    upload also needs no extra message: the state label already says the file
+    was saved to the cloud.
+    """
+    state = str(rec.get("state") or "")
+    _mark, label = _sync_status_bar_label(rec)
+    name = " ".join(str(rec.get("name") or "").split()) or "Gist 文件"
+    clock = _status_clock(rec.get("at"), "%H:%M:%S")
+    head = f"{name} · {label}"
+    if clock:
+        head += f"（{clock}）"
+    message = str(rec.get("message") or "").strip()
+    if state == "synced" and (message == "已同步到 GitHub。"
+                              or message.startswith("已放弃本地修改")):
+        message = ""
+    return (head + (f"：{message}" if message else ""))[:400]
+
+
+def _sync_page_status(rec: dict) -> tuple[str, str]:
+    """Short status label (and tone) for the page's sync block.
+
+    A successful sync has a few variants whose raw message repeats the
+    generic "synced" label; name the actual outcome instead.
+    """
+    state = str(rec.get("state") or "")
+    message = str(rec.get("message") or "").strip()
+    if state == "synced":
+        if message.startswith("已放弃本地修改"):
+            return "已恢复云端版本", "info"
+        if message.startswith("已用本地版本覆盖远端"):
+            return "已覆盖远端", "success"
+        if message.startswith("远端内容已与本地一致"):
+            return "已与云端一致", "success"
+    return SYNC_LABELS.get(state, (state or "未知状态", "warning"))
 
 
 # --------------------------------------------------------------------------
@@ -138,6 +338,18 @@ def card(children: list[dict], *, click_id: str | None = None, grow: bool = Fals
     if grow:
         n["grow"] = True
     return n
+
+
+def list_item(children: list[dict], *, click_id: str) -> dict:
+    """Compact clickable list row: no card chrome, only the theme's hover state."""
+    return {
+        "type": "box",
+        "direction": "column",
+        "gap": 0,
+        "id": click_id,
+        "click": True,
+        "children": children,
+    }
 
 
 def code_block(text: str, language: str = "text") -> dict:
@@ -417,6 +629,78 @@ class WincRpc:
 
 class GistError(Exception):
     pass
+
+
+class GistApiError(GistError):
+    """A GitHub REST failure that also carries the HTTP status (if any)."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def github_request_json(base: str, token: str, path: str,
+                        method: str = "GET", payload: Any = None,
+                        timeout: float = REQUEST_TIMEOUT) -> Any:
+    """One GitHub REST call with no RPC, token-store or UI side effects.
+
+    Safe to call from the background sync worker: everything it needs is
+    passed in explicitly.  Raises GistApiError on failure.
+    """
+    url = base.rstrip("/") + path
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": f"WincGists/{PLUGIN_VERSION}",
+        "Authorization": "Bearer " + token,
+    }
+    if data is not None:
+        headers["Content-Type"] = "application/json; charset=utf-8"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            body = exc.read().decode("utf-8", "replace")
+            try:
+                js = json.loads(body)
+                detail = str(js.get("message") or js.get("error") or "")[:300]
+            except Exception:
+                detail = body[:300]
+        except Exception:
+            pass
+        finally:
+            exc.close()
+        if exc.code == 401:
+            prefix = "GitHub 登录无效或已过期（401），请重新登录"
+        elif exc.code == 403:
+            prefix = "GitHub 拒绝访问（403）：权限不足或触发了 API 速率限制"
+        elif exc.code == 404:
+            prefix = "GitHub 上找不到该资源（404）"
+        elif exc.code == 422:
+            prefix = "GitHub 拒绝了请求（422）"
+        else:
+            prefix = f"GitHub API 错误（{exc.code}）"
+        if detail:
+            prefix += f"：{detail}"
+        raise GistApiError(prefix, status=exc.code) from None
+    except urllib.error.URLError as exc:
+        raise GistApiError(f"无法连接 GitHub API：{exc.reason}") from None
+    except TimeoutError:
+        raise GistApiError(f"连接 GitHub API 超时（{int(timeout)}s）") from None
+    except (OSError, http.client.HTTPException) as exc:
+        raise GistApiError(f"无法连接 GitHub API：{exc}") from None
+    if not raw:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8", "replace"))
+    except json.JSONDecodeError:
+        return None
 
 
 # --------------------------------------------------------------------------
@@ -1013,6 +1297,37 @@ class WincGistsApp:
         # opening the file and saving it back.
         self.opened_bases: dict[str, str] = {}
         self.show_more = False
+        # Detail JSON prefetched off the RPC thread so opening a file from
+        # the tree does not wait for a GitHub round trip.  Only the list
+        # revision and its matching details live here; a list refresh or
+        # account/settings change invalidates the whole cache.
+        self._detail_cond = threading.Condition()
+        self._detail_cache: dict[str, dict] = {}
+        self._detail_inflight: set[str] = set()
+        self._detail_queue: deque[str] = deque()
+        self._detail_generation = 0
+        self._detail_token = ""
+        self._detail_base = ""
+        self._detail_workers: list[threading.Thread] = []
+        self._main_thread_id = threading.get_ident()
+        # ---- background save/sync engine ---------------------------------
+        # Every write back to GitHub (Ctrl+S auto-sync, manual retry and
+        # conflict resolution) runs on one worker thread.  Network I/O never
+        # happens on the RPC thread, and only one request per file can be in
+        # flight, so an older upload can never overwrite a newer local save.
+        self._sync_cond = threading.Condition()
+        self._sync_records: dict[str, dict] = {}
+        self._sync_seq: dict[str, int] = {}
+        self._sync_creds: dict[str, tuple[str, str, str]] = {}
+        self._sync_force: dict[str, bool] = {}
+        self._sync_queue: deque[str] = deque()
+        self._sync_queued: set[str] = set()
+        self._sync_running: str | None = None
+        self._sync_worker: threading.Thread | None = None
+        self._sync_epoch = 0
+        self._sync_ids: dict[str, int] = {}
+        self._sync_keys: dict[int, str] = {}
+        self._sync_next_id = 0
 
     # ---- settings / token ----------------------------------------------
 
@@ -1115,6 +1430,11 @@ class WincGistsApp:
                 self._token_kind = None
             if not force_refresh and self._token is not UNSET:
                 return self._token  # type: ignore[return-value]
+            if threading.get_ident() != self._main_thread_id:
+                # Worker threads must never read stdin (winc/getSecret) or
+                # refresh credentials; the RPC thread owns both.  Callers
+                # snapshot a token on the RPC thread before handing work off.
+                return None
 
             token: str | None = None
             kind: str | None = None
@@ -1297,6 +1617,165 @@ class WincGistsApp:
                 raise GistError(f"无法连接 GitHub API：{exc}") from None
         raise GistError("GitHub API 请求失败")
 
+    # ---- background detail prefetch -------------------------------------
+
+    def _fetch_gist_detail_bg(self, gid: str, token: str, base: str) -> dict | None:
+        """Fetch one Gist detail for the prefetch worker.
+
+        This runs on a worker thread and deliberately never touches stdin or
+        the token store: the caller passes a snapshot of the credentials and
+        API base captured on the RPC thread.  Any failure simply leaves the
+        cache empty; the click path will then do the normal synchronous
+        request and report errors as before.
+        """
+        url = base.rstrip("/") + "/gists/" + urllib.parse.quote(gid, safe="")
+        req = urllib.request.Request(url, headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": f"WincGists/{PLUGIN_VERSION}",
+            "Authorization": "Bearer " + token,
+        }, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as resp:
+                raw = resp.read()
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except (urllib.error.URLError, http.client.HTTPException,
+                TimeoutError, OSError, ValueError):
+            return None
+        if isinstance(data, dict) and data.get("id") == gid:
+            return data
+        return None
+
+    def _detail_worker(self) -> None:
+        while True:
+            with self._detail_cond:
+                while not self._detail_queue:
+                    self._detail_cond.wait()
+                gid = self._detail_queue.popleft()
+                if gid in self._detail_cache or gid in self._detail_inflight:
+                    continue
+                self._detail_inflight.add(gid)
+                generation = self._detail_generation
+                token = self._detail_token
+                base = self._detail_base
+            data = self._fetch_gist_detail_bg(gid, token, base)
+            with self._detail_cond:
+                if generation != self._detail_generation:
+                    # A refresh/login changed the list while this request was
+                    # in flight; its result belongs to an obsolete revision.
+                    continue
+                self._detail_inflight.discard(gid)
+                if data is not None and gid not in self._detail_cache:
+                    # A sync (PATCH) may have stored a fresher payload while
+                    # this prefetch was in flight; never overwrite it with the
+                    # older GET response.
+                    self._detail_cache[gid] = data
+
+    def _ensure_detail_workers_locked(self) -> None:
+        while len(self._detail_workers) < DETAIL_PREFETCH_WORKERS:
+            worker = threading.Thread(
+                target=self._detail_worker,
+                name=f"wincgists-detail-{len(self._detail_workers) + 1}",
+                daemon=True,
+            )
+            self._detail_workers.append(worker)
+            worker.start()
+
+    def _queue_detail_prefetch(self, gids: list[str], token: str, base: str) -> None:
+        with self._detail_cond:
+            self._detail_generation += 1
+            self._detail_cache.clear()
+            self._detail_inflight.clear()
+            self._detail_queue.clear()
+            seen: set[str] = set()
+            for gid in gids:
+                if isinstance(gid, str) and gid and gid not in seen:
+                    seen.add(gid)
+                    self._detail_queue.append(gid)
+            self._detail_token = token
+            self._detail_base = base.rstrip("/")
+            if self._detail_queue:
+                self._ensure_detail_workers_locked()
+                self._detail_cond.notify_all()
+
+    def _clear_detail_prefetch(self) -> None:
+        with self._detail_cond:
+            self._detail_generation += 1
+            self._detail_cache.clear()
+            self._detail_inflight.clear()
+            self._detail_queue.clear()
+            self._detail_token = ""
+            self._detail_base = ""
+
+    def _prioritize_detail(self, gid: str) -> None:
+        if not isinstance(gid, str) or not gid:
+            return
+        with self._detail_cond:
+            if not self._detail_token:
+                return
+            if gid in self._detail_cache or gid in self._detail_inflight:
+                return
+            try:
+                self._detail_queue.remove(gid)
+            except ValueError:
+                pass
+            self._detail_queue.appendleft(gid)
+            self._ensure_detail_workers_locked()
+            self._detail_cond.notify_all()
+
+    def _remember_detail(self, data: Any) -> None:
+        if not isinstance(data, dict):
+            return
+        gid = data.get("id")
+        if not isinstance(gid, str) or not gid:
+            return
+        with self._detail_cond:
+            self._detail_cache[gid] = data
+
+    def _remember_synced_gist(self, gid: str, gist: dict) -> None:
+        """Apply the fresh Gist payload returned by a successful upload.
+
+        GitHub bumps ``updated_at`` in the PATCH response.  Push it into the
+        in-memory list summary and the open detail so the displayed time
+        refreshes as soon as the sync worker re-renders, without waiting for
+        a full list reload.
+        """
+        self._remember_detail(gist)
+        if self.current_id == gid:
+            self.current = gist
+        updated = gist.get("updated_at")
+        if not isinstance(updated, str) or not updated:
+            return
+        for item in self.gists:
+            if isinstance(item, dict) and str(item.get("id") or "") == gid:
+                item["updated_at"] = updated
+                break
+
+    def _cached_detail(self, gid: str) -> dict | None:
+        with self._detail_cond:
+            data = self._detail_cache.get(gid)
+        return data if isinstance(data, dict) else None
+
+    def _forget_detail(self, gid: str) -> None:
+        with self._detail_cond:
+            self._detail_cache.pop(gid, None)
+
+    def _start_detail_prefetch(self) -> None:
+        # Unit tests swap in a FakeRpc; only the real transport talks to Winc
+        # and should spawn network workers after a list refresh.
+        if not isinstance(self.rpc, WincRpc):
+            return
+        token = self.get_token()
+        if not token:
+            return
+        try:
+            base = self.api_base()
+        except GistError:
+            return
+        gids = [str(g["id"]) for g in self.gists
+                if isinstance(g, dict) and isinstance(g.get("id"), str)]
+        self._queue_detail_prefetch(gids, token, base)
+
     # ---- data loading ---------------------------------------------------
 
     def reload_gists(self) -> None:
@@ -1311,6 +1790,7 @@ class WincGistsApp:
                 raise GistError("GitHub API 返回了意外的数据结构")
             self.gists = [g for g in data if isinstance(g, dict) and g.get("id")]
             self.loaded = True
+            self._start_detail_prefetch()
         except GistError as exc:
             self.error = str(exc)
         except Exception as exc:  # defensive: never crash the main loop
@@ -1320,19 +1800,26 @@ class WincGistsApp:
             self.render()
             self.update_status()
 
-    def open_gist(self, gid: str) -> None:
+    def open_gist(self, gid: str, *, force: bool = False) -> None:
         summary = next((g for g in self.gists if g.get("id") == gid), None)
         self.view = "detail"
         self.current_id = gid
         self.current = summary if isinstance(summary, dict) else {"id": gid}
         self.error = None
         self.show_more = False
+        cached = None if force else self._cached_detail(gid)
+        if cached is not None:
+            self.current = cached
+            self.loading = False
+            self.render()
+            return
         self.loading = True
         self.render()
         try:
             data = self.api("/gists/" + urllib.parse.quote(gid, safe=""))
             if isinstance(data, dict):
                 self.current = data
+                self._remember_detail(data)
             else:
                 raise GistError("GitHub API 返回了意外的数据结构")
         except GistError as exc:
@@ -1378,12 +1865,47 @@ class WincGistsApp:
                 return idx
         return None
 
-    def get_editor(self) -> dict | None:
+    def get_editor(self, *, include_text: bool = True) -> dict | None:
         try:
-            res = self.rpc.request("winc/getEditor", {"text": True})
+            res = self.rpc.request("winc/getEditor", {"text": include_text})
         except RpcError:
             return None
         return res if isinstance(res, dict) else None
+
+    def editor_has_unsaved_changes(self, path: Path) -> bool:
+        """Whether Winc holds unsaved edits for this exact cache file.
+
+        winc/getEditor only reports the active (or most recently used) text
+        document, so it misses dirty background tabs.  winc/readFile with
+        unsaved reads the live buffer of any open text tab instead, which
+        lets us compare the actual editor bytes with the cache on disk.
+        """
+        key = normalize_path(str(path))
+        try:
+            res = self.rpc.request(
+                "winc/readFile", {"path": str(path), "unsaved": True}
+            )
+        except RpcError:
+            # The buffer cannot be read.  Fall back to the active document's
+            # modified flag, and otherwise keep a previously opened path
+            # conservative rather than risk replacing its unsaved bytes.
+            ed = self.get_editor(include_text=False)
+            if isinstance(ed, dict) and ed.get("modified") is True:
+                ed_path = ed.get("path")
+                if isinstance(ed_path, str) and normalize_path(ed_path) == key:
+                    return True
+            return key in self.opened
+        if not isinstance(res, dict):
+            return key in self.opened
+        text = res.get("text")
+        if not isinstance(text, str):
+            # A binary or otherwise non-text tab cannot be edited as text.
+            return False
+        try:
+            disk = path.read_bytes()
+        except OSError:
+            return False
+        return text.encode("utf-8") != disk
 
     # ---- GitHub OAuth Device Flow ---------------------------------------
 
@@ -1504,6 +2026,89 @@ class WincGistsApp:
             self.notice_tone = "error"
         self.render()
 
+    def action_pick_raw_url(self, gid: str) -> None:
+        """Pick a file from the list tree and copy its RAW URL.
+
+        The Gist list response already carries each file's ``raw_url``.  Only
+        when it does not do we fall back to fetching (or reusing the prefetched)
+        Gist detail, so copying a RAW link normally needs no extra request and
+        never enters the detail page.
+        """
+        self.notice = None
+        self.notice_tone = "success"
+        if not isinstance(gid, str) or not gid:
+            return
+        summary = next(
+            (g for g in self.gists if isinstance(g, dict) and g.get("id") == gid),
+            None,
+        )
+        if not isinstance(summary, dict):
+            self.notice = "该 Gist 已不在当前列表中，请刷新后重试。"
+            self.notice_tone = "error"
+            self.render()
+            return
+
+        gist = self._cached_detail(gid) or summary
+        items = self._file_items_for(gist)
+        if not items:
+            self.notice = "这个 Gist 没有文件，无法复制 RAW 链接。"
+            self.notice_tone = "error"
+            self.render()
+            return
+
+        choices: list[dict] = []
+        for name, gist_file in items:
+            raw_url = gist_file.get("raw_url")
+            detail = ""
+            size = gist_file.get("size")
+            if isinstance(size, int):
+                detail = f"{size} B"
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                detail = (detail + " · " if detail else "") + "无 RAW 链接"
+            choices.append({"label": name, "detail": detail})
+
+        desc = " ".join(str(summary.get("description") or gist.get("description") or "").split())
+        title = f"复制 RAW 链接 · {desc}" if desc else "复制 RAW 链接"
+        pick = self.ask_pick(title, choices, 0)
+        if pick is None:
+            return
+        name, gist_file = items[pick]
+        raw_url = gist_file.get("raw_url")
+
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            # The list summary normally includes raw_url.  If it does not,
+            # resolve it from detail data without leaving the list view.
+            detail_data = self._cached_detail(gid)
+            if detail_data is None:
+                try:
+                    data = self.api("/gists/" + urllib.parse.quote(gid, safe=""))
+                except GistError as exc:
+                    self.notice = f"无法获取 {name} 的 RAW 链接：{exc}"
+                    self.notice_tone = "error"
+                    self.render()
+                    return
+                if isinstance(data, dict):
+                    self._remember_detail(data)
+                    detail_data = data
+            if isinstance(detail_data, dict):
+                for detail_name, detail_file in self._file_items_for(detail_data):
+                    if detail_name == name:
+                        raw_url = detail_file.get("raw_url")
+                        break
+
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            self.notice = f"GitHub 没有返回 {name} 的 RAW 链接，请刷新列表后重试。"
+            self.notice_tone = "error"
+            self.render()
+            return
+        if copy_text_to_clipboard(raw_url.strip()):
+            self.notice = f"已复制 {name} 的 RAW 链接。"
+            self.notice_tone = "success"
+        else:
+            self.notice = "无法写入系统剪贴板，请稍后重试。"
+            self.notice_tone = "error"
+        self.render()
+
     def action_oauth_logout(self) -> None:
         with self._auth_lock:
             flow = self._oauth_flow
@@ -1527,6 +2132,8 @@ class WincGistsApp:
             self.current_id = None
             self.view = "list"
             self.auto_attempted = False
+            self._reset_sync(clear_records=True)
+        self._clear_detail_prefetch()
         self.notice = "已退出 WincGists 的 GitHub 登录。"
         self.render()
         self.update_status()
@@ -1578,6 +2185,7 @@ class WincGistsApp:
                 self.current_id = None
                 self.view = "list"
                 self.auto_attempted = True
+                self._reset_sync(clear_records=True)
                 self.notice = (
                     "GitHub 授权成功，但登录凭据未能保存；本次会话仍可使用，退出 Winc 后需要重新登录。"
                     if storage_error else "GitHub 授权成功。"
@@ -1585,6 +2193,7 @@ class WincGistsApp:
         except Exception as exc:
             self._oauth_finish_error(flow, "invalid_response", str(exc)[:200])
             return
+        self._clear_detail_prefetch()
         # The worker only sends winc/render notifications and REST calls;
         # it never reads stdin, so it can safely kick off the first load.
         self.reload_gists()
@@ -1699,7 +2308,10 @@ class WincGistsApp:
         return self.write_cache_bytes(gid, name, _decode_gist_file(gist_file))
 
     def _file_items(self) -> list[tuple[str, dict]]:
-        files = (self.current or {}).get("files") or {}
+        return self._file_items_for(self.current or {})
+
+    def _file_items_for(self, gist: dict) -> list[tuple[str, dict]]:
+        files = gist.get("files") or {}
         if not isinstance(files, dict):
             return []
         return sorted(((str(k), v) for k, v in files.items() if isinstance(v, dict)),
@@ -1739,16 +2351,31 @@ class WincGistsApp:
             local_hash = file_sha256(local) if local is not None else None
             base = self._cache_base(gid, name)
             write = True
+            opened_base: str | None = remote_hash
+            dirty_editor = False
             if local is not None and local_hash != remote_hash:
                 if base and local_hash == base:
-                    # The local file is exactly what we last synced, so only
-                    # GitHub moved.  Refresh the cache instead of opening a
-                    # stale copy that would later overwrite the new content.
-                    remote_updated = True
+                    if self.editor_has_unsaved_changes(path):
+                        # The cache on disk still matches the old base, but
+                        # Winc is holding newer, unsaved bytes in memory.
+                        # Refreshing the cache here would advance
+                        # opened_bases while the editor kept the old buffer,
+                        # making the next save look conflict-free.
+                        dirty_editor = True
+                        local_modified = True
+                        write = False
+                        opened_base = base
+                    else:
+                        # The local file is exactly what we last synced, so
+                        # only GitHub moved.  Refresh the cache instead of
+                        # opening a stale copy that would later overwrite the
+                        # new content.
+                        remote_updated = True
                 elif base and remote_hash == base:
                     # Only the local file changed; keep the user's edits.
                     local_modified = True
                     write = False
+                    opened_base = base
                 else:
                     pick = self.ask_pick(
                         f"{name}：本地缓存和 GitHub 上的内容都变了",
@@ -1763,11 +2390,17 @@ class WincGistsApp:
                         return
                     write = pick == 2
                     local_modified = not write
+                    # Opening the local version means the editor content is
+                    # still based on the old remote revision.  Keep that
+                    # baseline so saving must ask before replacing the newer
+                    # remote version.
+                    opened_base = remote_hash if write else base
             if write:
                 path = self.write_cache_bytes(gid, name, incoming)
                 self.record_cache_base(gid, name, incoming, truncated=incomplete)
-            elif local is not None and local_hash == remote_hash:
-                self.record_cache_base(gid, name, incoming, truncated=incomplete)
+                # The cache now equals the remote revision: any previous
+                # pending/conflict state for this file is obsolete.
+                self._forget_sync_record(key)
             if incomplete:
                 self.readonly[key] = "GitHub 未返回完整文件内容"
         except Exception as exc:
@@ -1775,33 +2408,517 @@ class WincGistsApp:
             self.render()
             return
         self.opened[normalize_path(str(path))] = (gid, name)
-        # This is the remote revision the user is editing against.  Using
-        # the local bytes here would make an ordinary "keep my unsaved
-        # cache edits" open look like a remote change at save time.
-        self.opened_bases[normalize_path(str(path))] = remote_hash
+        # Track the remote revision the editor content is based on.  A local
+        # or dirty buffer keeps the old base so saving still reports the
+        # remote change; a fresh (or clean, successfully refreshed) open
+        # advances to the remote hash.
+        if opened_base:
+            self.opened_bases[normalize_path(str(path))] = opened_base
+        else:
+            self.opened_bases.pop(normalize_path(str(path)), None)
         self.last_opened = (gid, name)
 
         if incomplete:
             self.notice_tone = "warning"
             self.notice = (f"{name} 超过 GitHub API 的 1 MB 返回上限，无法取得完整内容；"
                            "已打开的内容仅供查看，保存已禁用。请在 GitHub 网页上编辑。")
+        elif dirty_editor:
+            self.notice_tone = "warning"
+            self.notice = (f"检测到 {name} 在 Winc 编辑器中有未保存的修改，"
+                           "GitHub 上的新版本尚未写入本地缓存；保存时会再次确认，"
+                           "不会自动覆盖远端。请先保存或关闭编辑器后再刷新。")
         elif local_modified:
             self.notice_tone = "warning"
             self.notice = (f"检测到本地缓存 {name} 有未写回 Gist 的修改，已保留本地内容并打开。"
-                           "编辑后回到此页点「保存当前编辑器」写回 GitHub。")
+                           "在编辑器里按 Ctrl+S 保存会自动同步回 GitHub，"
+                           "也可回到此页点「立即同步」。")
         elif remote_updated:
             self.notice_tone = "info"
             self.notice = "GitHub 上的内容已更新，已把最新版本同步到本地缓存并打开。"
 
         # winc/openFile is a notification (no JSON-RPC id); Winc answers
         # unknown requests with -32601. Only an optional line/column jump
-        # returns a result.
+        # returns a result.  A clean open needs no banner: the editor opens
+        # it, and the status block below reports any later save/sync work.
         self.rpc.notify("winc/openFile", {"path": str(path), "view": "text"})
-        if not self.notice:
-            self.notice = f"已请求在 Winc 编辑器中打开 {name}。编辑后回到此页点「保存当前编辑器」。"
+        self.render()
+
+    def action_open_tree_file(self, gid: str, index: int) -> None:
+        """Open a file straight from the tree without leaving the list page."""
+        summary = next((g for g in self.gists if g.get("id") == gid), None)
+        self.current_id = gid
+        self.current = summary if isinstance(summary, dict) else {"id": gid}
+        self.error = None
+        data = self._cached_detail(gid)
+        if data is None:
+            try:
+                data = self.api("/gists/" + urllib.parse.quote(gid, safe=""))
+            except Exception as exc:
+                self.current = None
+                self.error = f"无法加载 Gist：{exc}"
+                self.render()
+                return
+            self._remember_detail(data)
+        if not isinstance(data, dict):
+            self.current = None
+            self.error = "GitHub API 返回了意外的数据结构"
+            self.render()
+            return
+        self.current = data
+        self.action_open_file(index)
+
+    # ---- background save/sync engine ------------------------------------
+
+    def auto_sync_enabled(self) -> bool:
+        value = self.settings.get(AUTO_SYNC_KEY, True)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            return value.strip().lower() not in ("false", "0", "off", "no")
+        if value is None:
+            return True
+        return bool(value)
+
+    def _sync_sid_locked(self, key: str) -> int:
+        sid = self._sync_ids.get(key)
+        if sid is None:
+            self._sync_next_id += 1
+            sid = self._sync_next_id
+            self._sync_ids[key] = sid
+            self._sync_keys[sid] = key
+        return sid
+
+    def _sync_record_locked(self, key: str, gid: str, name: str) -> dict:
+        rec = self._sync_records.get(key)
+        if rec is None or rec.get("gid") != gid or rec.get("name") != name:
+            rec = {
+                "sid": self._sync_sid_locked(key),
+                "key": key,
+                "gid": gid,
+                "name": name,
+                "state": "unsynced",
+                "message": "",
+                "at": time.time(),
+                "conflict": None,
+                "error_kind": None,
+            }
+            self._sync_records[key] = rec
+        return rec
+
+    def _sync_set_locked(self, key: str, gid: str, name: str, state: str,
+                         message: str, *, error_kind: str | None = None,
+                         conflict: dict | None = None) -> dict:
+        rec = self._sync_record_locked(key, gid, name)
+        rec["state"] = state
+        rec["message"] = message
+        rec["at"] = time.time()
+        rec["error_kind"] = error_kind
+        rec["conflict"] = conflict
+        return rec
+
+    def sync_status(self, key: str) -> dict | None:
+        """Snapshot of the sync record for one cache file, or None."""
+        with self._sync_cond:
+            rec = self._sync_records.get(key)
+            if rec is None:
+                return None
+            copy = dict(rec)
+            conflict = rec.get("conflict")
+            copy["conflict"] = dict(conflict) if isinstance(conflict, dict) else None
+            return copy
+
+    def _latest_sync_record(self) -> dict | None:
+        """The save/sync event the status bar should currently show.
+
+        Work in flight wins over finished records so the bar reports
+        "正在保存" while an upload runs; otherwise the most recently
+        updated record (success, conflict or failure) is shown.
+        """
+        with self._sync_cond:
+            records = list(self._sync_records.values())
+        if not records:
+            return None
+        for state in ("syncing", "pending"):
+            active = [r for r in records if r.get("state") == state]
+            if active:
+                records = active
+                break
+        rec = max(records, key=lambda r: float(r.get("at") or 0))
+        return dict(rec)
+
+    def _reset_sync(self, *, clear_records: bool) -> None:
+        """Forget queued work; results from the old epoch are dropped."""
+        with self._sync_cond:
+            self._sync_epoch += 1
+            self._sync_queue.clear()
+            self._sync_queued.clear()
+            self._sync_force.clear()
+            self._sync_creds.clear()
+            self._sync_seq.clear()
+            if clear_records:
+                self._sync_records.clear()
+                self._sync_ids.clear()
+                self._sync_keys.clear()
+            self._sync_cond.notify_all()
+
+    def _forget_sync_record(self, key: str) -> None:
+        """Drop the status/queue for a file that was just refreshed from remote."""
+        with self._sync_cond:
+            self._sync_seq[key] = self._sync_seq.get(key, 0) + 1
+            self._sync_records.pop(key, None)
+            self._sync_force.pop(key, None)
+            self._sync_queued.discard(key)
+            try:
+                self._sync_queue.remove(key)
+            except ValueError:
+                pass
+            self._sync_cond.notify_all()
+
+    def _ensure_sync_worker_locked(self) -> None:
+        worker = self._sync_worker
+        if worker is not None and worker.is_alive():
+            return
+        worker = threading.Thread(target=self._sync_worker_loop,
+                                  name="wincgists-sync", daemon=True)
+        self._sync_worker = worker
+        worker.start()
+
+    def _enqueue_sync(self, key: str, gid: str, name: str, *,
+                      force: bool = False, refresh_token: bool = False) -> bool:
+        """Queue one file to be written back to GitHub (RPC thread only)."""
+        self.error = None
+        try:
+            base = self.api_base()
+        except GistError as exc:
+            with self._sync_cond:
+                self._sync_set_locked(key, gid, name, "error", str(exc),
+                                      error_kind="config")
+            self.update_status()
+            return False
+        token = (self.get_token(force_refresh=True) if refresh_token
+                 else self.get_token())
+        kind = self._token_kind or "pat"
+        if not token:
+            msg = self.auth_error or (
+                "尚未登录 GitHub。请在 WincGists 页面点「通过 GitHub 登录」，"
+                "或在 Winc 设置 → 插件 → WincGists 中配置 Personal Access Token（githubToken）。"
+            )
+            with self._sync_cond:
+                self._sync_set_locked(key, gid, name, "error", msg,
+                                      error_kind="auth")
+            self.update_status()
+            return False
+        with self._sync_cond:
+            self._sync_record_locked(key, gid, name)
+            self._sync_seq[key] = self._sync_seq.get(key, 0) + 1
+            if force:
+                self._sync_force[key] = True
+            self._sync_creds[key] = (token, kind, base)
+            already = (self._sync_running == key) or (key in self._sync_queued)
+            if not already:
+                self._sync_set_locked(
+                    key, gid, name, "pending",
+                    "已保存到本地缓存，等待同步到 GitHub…")
+                self._sync_queue.append(key)
+                self._sync_queued.add(key)
+                self._ensure_sync_worker_locked()
+            self._sync_cond.notify_all()
+        self.update_status()
+        return True
+
+    def _sync_worker_loop(self) -> None:
+        while True:
+            with self._sync_cond:
+                while not self._sync_queue:
+                    self._sync_cond.wait()
+                key = self._sync_queue.popleft()
+                self._sync_queued.discard(key)
+                if self._sync_running is not None:
+                    # Defensive: this is the only consumer thread.
+                    continue
+                rec = self._sync_records.get(key)
+                creds = self._sync_creds.get(key)
+                if rec is None or creds is None:
+                    continue
+                gid, name = rec["gid"], rec["name"]
+                seq = self._sync_seq.get(key, 0)
+                force = self._sync_force.pop(key, False)
+                epoch = self._sync_epoch
+                self._sync_running = key
+                rec["state"] = "syncing"
+                rec["message"] = "正在检查远端版本并同步到 GitHub…"
+                rec["at"] = time.time()
+                rec["conflict"] = None
+                rec["error_kind"] = None
+            self.render()
+            self.update_status()
+            result = self._perform_sync(key, gid, name, creds, force, epoch)
+            with self._sync_cond:
+                self._sync_running = None
+                if epoch == self._sync_epoch and key in self._sync_records:
+                    if self._sync_seq.get(key, 0) > seq:
+                        # A newer local save arrived while this pass was in
+                        # flight.  If this pass already wrote the older
+                        # snapshot to GitHub, the remote now equals it: advance
+                        # the baseline so the re-run does not mistake our own
+                        # upload for a concurrent remote edit.
+                        if result.get("kind") == "ok":
+                            gist = result.get("gist")
+                            if isinstance(gist, dict):
+                                self._remember_synced_gist(gid, gist)
+                            uploaded_sha = result.get("uploaded_sha")
+                            if isinstance(uploaded_sha, str) and uploaded_sha:
+                                self.opened_bases[key] = uploaded_sha
+                            synced_bytes = result.get("synced_bytes")
+                            if isinstance(synced_bytes, (bytes, bytearray)):
+                                self.record_cache_base(gid, name, bytes(synced_bytes))
+                        # The newest bytes are already on disk; run again so
+                        # the newest content wins.
+                        self._sync_set_locked(
+                            key, gid, name, "pending",
+                            "本地又有新的保存，等待同步最新版本…")
+                        if key not in self._sync_queued:
+                            self._sync_queue.appendleft(key)
+                            self._sync_queued.add(key)
+                    else:
+                        self._apply_sync_result_locked(key, gid, name, result)
+                self._sync_cond.notify_all()
+            self.render()
+            self.update_status()
+
+    @staticmethod
+    def _sync_error_result(exc: GistError) -> dict:
+        status = getattr(exc, "status", None)
+        if status == 401:
+            kind = "auth"
+            message = f"{exc}。本地修改仍保留；请重新登录后点「重试同步」。"
+        elif isinstance(status, int):
+            kind = "api"
+            message = f"{exc}。本地修改仍保留，可点「重试同步」。"
+        else:
+            kind = "network"
+            message = f"{exc}。本地修改仍保留，可点「重试同步」。"
+        return {"kind": "error", "error_kind": kind, "message": message}
+
+    def _perform_sync(self, key: str, gid: str, name: str,
+                      creds: tuple[str, str, str], force: bool,
+                      epoch: int) -> dict:
+        """Network + disk part of one sync pass; no shared-state mutation."""
+        token, _kind, base = creds
+        if key in self.readonly:
+            return {"kind": "blocked",
+                    "message": f"只读：{self.readonly[key]}。本地修改不会写回 GitHub。"}
+        path = self.cache_path(gid, name)
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            return {"kind": "error", "error_kind": "missing",
+                    "message": "本地缓存文件不存在（可能已被移动或删除），无法同步。"}
+        except OSError as exc:
+            return {"kind": "error", "error_kind": "local",
+                    "message": f"无法读取本地缓存文件：{exc}"}
+        local_hash = file_sha256(data)
+        gist_path = "/gists/" + urllib.parse.quote(gid, safe="")
+        try:
+            remote = github_request_json(base, token, gist_path, "GET")
+        except GistError as exc:
+            return self._sync_error_result(exc)
+        if not isinstance(remote, dict):
+            return {"kind": "error", "error_kind": "response",
+                    "message": "GitHub API 返回了意外的数据结构，已取消同步。"}
+        remote_files = remote.get("files")
+        remote_file = remote_files.get(name) if isinstance(remote_files, dict) else None
+        if not isinstance(remote_file, dict):
+            return {"kind": "error", "error_kind": "notfound",
+                    "message": (f"GitHub 上的这个 Gist 已经没有文件 {name}"
+                                "（可能已在别处被删除或重命名）。本地修改仍保留，未写入任何内容。")}
+        remote_data = _decode_gist_file(remote_file)
+        if _truncated_gist_file(remote_file, remote_data):
+            # The API truncates large files at 1 MB.  Compare against the
+            # real bytes, never the truncated preview.
+            full = fetch_full_gist_file(remote_file)
+            if full is None:
+                return {"kind": "error", "error_kind": "truncated",
+                        "message": ("GitHub 未返回该文件的完整远端版本（被截断），"
+                                    "且无法通过 raw_url 取得完整内容；无法安全确认远端是否变化，"
+                                    "已取消同步。本地修改仍保留。")}
+            remote_data = full
+        remote_hash = file_sha256(remote_data)
+        if local_hash == remote_hash:
+            return {"kind": "ok", "message": "远端内容已与本地一致。",
+                    "uploaded_sha": local_hash, "synced_bytes": data,
+                    "gist": remote, "forced": False}
+        if not force:
+            base_hash = self.opened_bases.get(key) or self._cache_base(gid, name)
+            if base_hash is None or remote_hash != base_hash:
+                return {"kind": "conflict",
+                        "message": ("远端在你上次同步之后又被修改，未自动覆盖。"
+                                    "请选择「覆盖远端」「放弃本地」或「取消」。"),
+                        "remote_hash": remote_hash, "remote_bytes": remote_data}
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"kind": "error", "error_kind": "encoding",
+                    "message": "本地缓存文件不是有效的 UTF-8 文本，无法写回 GitHub Gist。本地修改仍保留。"}
+        try:
+            res = github_request_json(base, token, gist_path, "PATCH",
+                                      {"files": {name: {"content": text}}})
+        except GistError as exc:
+            return self._sync_error_result(exc)
+        if not isinstance(res, dict):
+            return {"kind": "error", "error_kind": "response",
+                    "message": "GitHub API 返回了意外的数据结构；无法确认是否已写入，请重试同步。"}
+        return {"kind": "ok", "message": "已同步到 GitHub。",
+                "uploaded_sha": local_hash, "synced_bytes": data,
+                "gist": res, "forced": bool(force)}
+
+    def _apply_sync_result_locked(self, key: str, gid: str, name: str,
+                                  result: dict) -> None:
+        if key not in self._sync_records:
+            return
+        kind = result.get("kind")
+        if kind == "ok":
+            gist = result.get("gist")
+            if isinstance(gist, dict):
+                self._remember_synced_gist(gid, gist)
+            uploaded_sha = result.get("uploaded_sha")
+            if isinstance(uploaded_sha, str) and uploaded_sha:
+                self.opened_bases[key] = uploaded_sha
+            data = result.get("synced_bytes")
+            if isinstance(data, (bytes, bytearray)):
+                self.record_cache_base(gid, name, bytes(data))
+            message = ("已用本地版本覆盖远端并同步到 GitHub。"
+                       if result.get("forced") else str(result.get("message") or "已同步到 GitHub。"))
+            self._sync_set_locked(key, gid, name, "synced", message)
+            return
+        if kind == "conflict":
+            conflict = {
+                "remote_hash": result.get("remote_hash"),
+                "remote_bytes": result.get("remote_bytes"),
+                "base": self.opened_bases.get(key) or self._cache_base(gid, name),
+            }
+            self._sync_set_locked(key, gid, name, "conflict",
+                                  str(result.get("message") or ""),
+                                  conflict=conflict)
+            return
+        if kind == "blocked":
+            self._sync_set_locked(key, gid, name, "blocked",
+                                  str(result.get("message") or ""),
+                                  error_kind="readonly")
+            return
+        self._sync_set_locked(key, gid, name, "error",
+                              str(result.get("message") or "同步失败。"),
+                              error_kind=str(result.get("error_kind") or "error"))
+
+    def on_document_saved(self, path: str) -> None:
+        """winc/documentSaved: the editor wrote `path` to disk (Ctrl+S)."""
+        key = normalize_path(path)
+        target = self.opened.get(key)
+        if target is None:
+            return
+        gid, name = target
+        # A new save supersedes any earlier banner (for example an old
+        # read-only/local notice); progress lives in the sync block.
+        self.notice = None
+        self.notice_tone = "success"
+        if not self.auto_sync_enabled():
+            with self._sync_cond:
+                self._sync_set_locked(
+                    key, gid, name, "local",
+                    "已保存到本地缓存；「保存时自动同步 GitHub」已关闭，点「立即同步」写回 GitHub。")
+            self.render()
+            self.update_status()
+            return
+        reason = self.readonly.get(key)
+        if reason:
+            with self._sync_cond:
+                self._sync_set_locked(
+                    key, gid, name, "blocked",
+                    f"只读：{reason}。本地修改不会写回 GitHub。",
+                    error_kind="readonly")
+            self.render()
+            self.update_status()
+            return
+        self._enqueue_sync(key, gid, name)
+        self.render()
+        self.update_status()
+
+    def _discard_local_changes(self, key: str, gid: str, name: str,
+                               remote_bytes: bytes) -> None:
+        try:
+            self.write_cache_bytes(gid, name, remote_bytes)
+            self.record_cache_base(gid, name, remote_bytes)
+        except OSError as exc:
+            self.error = f"无法把远端版本写回本地缓存：{exc}"
+            return
+        self.opened_bases[key] = file_sha256(remote_bytes)
+        self.readonly.pop(key, None)
+        with self._sync_cond:
+            self._sync_seq[key] = self._sync_seq.get(key, 0) + 1
+            self._sync_force.pop(key, None)
+            self._sync_queued.discard(key)
+            try:
+                self._sync_queue.remove(key)
+            except ValueError:
+                pass
+            if key in self._sync_records:
+                self._sync_set_locked(
+                    key, gid, name, "synced",
+                    "已放弃本地修改，本地缓存已恢复为 GitHub 上的版本。"
+                    "如编辑器仍显示旧内容，请关闭该标签后重新打开。")
+            self._sync_cond.notify_all()
+        self.error = None
+        self.notice_tone = "info"
+        self.notice = (f"已放弃 {name} 的本地修改，本地缓存已恢复为 GitHub 上的版本；"
+                       "如编辑器仍显示旧内容，请关闭标签后重新打开。")
+
+    def _cancel_sync(self, key: str, gid: str, name: str) -> None:
+        with self._sync_cond:
+            self._sync_seq[key] = self._sync_seq.get(key, 0) + 1
+            self._sync_force.pop(key, None)
+            self._sync_queued.discard(key)
+            try:
+                self._sync_queue.remove(key)
+            except ValueError:
+                pass
+            self._sync_set_locked(
+                key, gid, name, "unsynced",
+                "已取消同步：本地修改仍保留，远端未被覆盖。需要时可点「重试同步」。")
+            self._sync_cond.notify_all()
+        self.notice_tone = "info"
+        self.notice = f"已取消同步 {name}：本地修改仍保留，远端未被覆盖。"
+
+    def _on_sync_click(self, node_id: str) -> None:
+        parts = node_id.split(":")
+        if len(parts) != 3 or parts[0] != "sync":
+            return
+        action, raw_sid = parts[1], parts[2]
+        try:
+            sid = int(raw_sid)
+        except ValueError:
+            return
+        with self._sync_cond:
+            key = self._sync_keys.get(sid)
+            rec = self._sync_records.get(key) if key else None
+            if rec is None:
+                return
+            gid, name, state = rec["gid"], rec["name"], rec["state"]
+            conflict = dict(rec["conflict"]) if isinstance(rec.get("conflict"), dict) else None
+        if action == "retry":
+            self._enqueue_sync(key, gid, name, refresh_token=True)
+        elif action == "overwrite":
+            if state == "conflict":
+                self._enqueue_sync(key, gid, name, force=True)
+        elif action == "discard":
+            remote_bytes = conflict.get("remote_bytes") if conflict else None
+            if state == "conflict" and isinstance(remote_bytes, (bytes, bytearray)):
+                self._discard_local_changes(key, gid, name, bytes(remote_bytes))
+        elif action == "cancel":
+            self._cancel_sync(key, gid, name)
         self.render()
 
     def action_sync_current(self) -> None:
+        """Manual "立即同步 / 重试同步": sync the saved cache file to GitHub."""
         ed = self.get_editor()
         if ed is None:
             self.error = "没有可读取的编辑器文档。请先从 WincGists 打开一个 Gist 文件。"
@@ -1817,75 +2934,37 @@ class WincGistsApp:
         if target is None:
             # Never fall back to the last opened Gist: that would upload the
             # contents of an unrelated editor buffer into the wrong file.
-            self.error = ("当前编辑器不是从 WincGists 打开的 Gist 缓存文件。请先在 Gist 详情里"
-                          "点击文件卡片打开，编辑后直接点「保存当前编辑器」。")
+            self.error = ("当前编辑器不是从 WincGists 打开的 Gist 缓存文件。请先从 WincGists "
+                          "列表或详情里打开一个 Gist 文件，编辑并按 Ctrl+S 保存即可自动同步。")
             self.render()
             return
         gid, name = target
         key = normalize_path(path)
-        if key in self.readonly:
-            self.error = (f"{name} 当前为只读：{self.readonly[key]}。"
-                          "请勿把不完整的内容写回 GitHub。")
-            self.render()
-            return
-        if self.current_id and gid != self.current_id:
+        if self.view == "detail" and self.current_id and gid != self.current_id:
             self.error = (f"当前编辑器属于另一个 Gist（{gid[:8]}…），不是正在查看的 Gist。"
-                          "请回到该 Gist 的详情页再点保存。")
+                          "请回到该 Gist 的详情页再点同步。")
             self.render()
             return
-        self.loading = True
-        self.error = None
-        self.render()
-        base = self.opened_bases.get(key) or self._cache_base(gid, name)
-        overwrite_remote = False
-        try:
-            gist_path = "/gists/" + urllib.parse.quote(gid, safe="")
-            remote = self.api(gist_path, "GET")
-            remote_files = remote.get("files") if isinstance(remote, dict) else None
-            remote_file = remote_files.get(name) if isinstance(remote_files, dict) else None
-            if not isinstance(remote_file, dict):
-                self.error = (f"GitHub 上的这个 Gist 已经没有文件 {name}（可能已在别处被删除或重命名）。"
-                              "未写入任何内容；请刷新后重新打开。")
-                return
-            remote_data = _decode_gist_file(remote_file)
-            if _truncated_gist_file(remote_file, remote_data):
-                self.error = ("GitHub 未返回该文件的完整远端版本（被截断），"
-                              "无法安全确认是否与本地基线一致；已取消保存。")
-                return
-            remote_hash = file_sha256(remote_data)
-            if base is None or remote_hash != base:
-                pick = self.ask_pick(
-                    f"{name}：GitHub 上的内容在你打开之后被修改了",
-                    [
-                        {"label": "取消保存", "detail": "推荐：先刷新 Gist，保留双方内容后手动合并"},
-                        {"label": "仍用当前编辑器内容覆盖远端",
-                         "detail": "远端的新修改会丢失"},
-                    ],
-                    0,
-                )
-                if pick != 1:
-                    self.error = "远端已变化，已取消保存。请点文件卡片重新打开以取得最新版本。"
-                    return
-                overwrite_remote = True
-            res = self.api(gist_path, "PATCH",
-                           {"files": {name: {"content": text}}})
-            if isinstance(res, dict):
-                self.current = res
-            data = text.encode("utf-8")
-            self.write_cache_bytes(gid, name, data)
-            self.record_cache_base(gid, name, data)
-            self.opened_bases[key] = file_sha256(data)
-            self.readonly.pop(key, None)
-            self.notice_tone = "success"
-            self.notice = f"已把当前编辑器内容保存回 Gist 的 {name}。"
-            if overwrite_remote:
-                self.notice_tone = "warning"
-                self.notice = (f"已用编辑器内容覆盖远端的 {name}；远端的修改已被替换。")
-        except GistError as exc:
-            self.error = str(exc)
-        finally:
-            self.loading = False
+        reason = self.readonly.get(key)
+        if reason:
+            with self._sync_cond:
+                self._sync_set_locked(
+                    key, gid, name, "blocked",
+                    f"只读：{reason}。本地修改不会写回 GitHub。",
+                    error_kind="readonly")
+            self.error = (f"{name} 当前为只读：{reason}。"
+                          "不完整的内容不会写回 GitHub；请在 GitHub 网页上编辑。")
             self.render()
+            return
+        if self.editor_has_unsaved_changes(self.cache_path(gid, name)):
+            self.error = ("编辑器里还有未保存的修改。请先在编辑器按 Ctrl+S 保存"
+                          "（保存后会自动同步到 GitHub），再点同步。")
+            self.render()
+            return
+        self.error = None
+        self.notice = None
+        self._enqueue_sync(key, gid, name, refresh_token=True)
+        self.render()
 
     def action_add_editor_file(self) -> None:
         if not self.current:
@@ -1934,7 +3013,7 @@ class WincGistsApp:
             res = self.api("/gists/" + urllib.parse.quote(gid, safe=""), "PATCH",
                            {"files": {name: {"content": text}}})
             if isinstance(res, dict):
-                self.current = res
+                self._remember_synced_gist(gid, res)
             data = text.encode("utf-8")
             self.write_cache_bytes(gid, name, data)
             self.record_cache_base(gid, name, data)
@@ -1969,7 +3048,7 @@ class WincGistsApp:
             res = self.api("/gists/" + urllib.parse.quote(gid, safe=""), "PATCH",
                            {"files": {name: None}})
             if isinstance(res, dict):
-                self.current = res
+                self._remember_synced_gist(gid, res)
             meta = self.load_cache_meta(gid)
             if meta["files"].pop(name, None) is not None:
                 self.save_cache_meta(gid, meta)
@@ -2004,6 +3083,7 @@ class WincGistsApp:
         try:
             self.api("/gists/" + urllib.parse.quote(gid, safe=""), "DELETE")
             self.gists = [g for g in self.gists if g.get("id") != gid]
+            self._forget_detail(gid)
             self.current = None
             self.current_id = None
             self.view = "list"
@@ -2026,6 +3106,7 @@ class WincGistsApp:
             if isinstance(res, dict) and res.get("id"):
                 self.current = res
                 self.current_id = str(res.get("id"))
+                self._remember_detail(res)
                 self.notice = "已 Fork 成新的 Gist；现在显示的是 Fork 后的版本。"
             else:
                 self.notice = "已发送 Fork 请求。"
@@ -2044,7 +3125,7 @@ class WincGistsApp:
         pick = self.ask_pick(
             "新建 Gist — 可见性",
             [
-                {"label": "Secret Gist（未列出，知晓链接者可访问）", "detail": "默认；不出现在个人主页或搜索中，但链接可被任何人访问"},
+                {"label": "Secret Gist（仅链接可访问）", "detail": "默认；不出现在个人主页或搜索中，但知道链接的人可以访问"},
                 {"label": "Public Gist（公开）", "detail": "任何人都可以看到并搜索到"},
             ],
             0,
@@ -2167,26 +3248,39 @@ class WincGistsApp:
         with self._auth_lock:
             if self._oauth_flow is not None:
                 has_token = False
-        if not has_token:
-            text = "Gists —"
-            badge: Any = None
-            tooltip = "WincGists：尚未登录"
-        elif self.error:
-            text = "Gists !"
-            badge = True
-            tooltip = "WincGists：" + self.error[:160]
-        elif self.loading:
-            text = "Gists …"
-            badge = True
-            tooltip = "WincGists：正在加载"
-        elif self.loaded:
-            text = f"Gists {len(self.gists)}"
-            badge = len(self.gists) or None
-            tooltip = f"WincGists：{len(self.gists)} 个 Gist（点击快速打开）"
+        sync_rec: dict | None = None
+        if self.error:
+            text = "WinGists !"
+            badge: Any = True
+            tooltip = self.error[:160]
         else:
-            text = "Gists"
-            badge = None
-            tooltip = "WincGists：点击快速打开"
+            # A cloud-save result is the most useful thing the bar can show:
+            # keep it visible while the page reloads, the sidebar is closed,
+            # or a save failed because the login is missing/expired.
+            sync_rec = self._latest_sync_record()
+            if sync_rec is not None:
+                text = _sync_status_bar_text(sync_rec)
+                tooltip = _sync_status_bar_tooltip(sync_rec)
+                badge = True if sync_rec.get("state") in ("conflict", "error") else None
+            elif not has_token:
+                text = "WinGists —"
+                badge = None
+                tooltip = "尚未登录"
+            elif self.loading:
+                text = "WinGists …"
+                badge = None
+                tooltip = "正在加载"
+            elif self.loaded:
+                text = f"WinGists {len(self.gists)}"
+                # winc/setBadge renders any non-zero number as a dot.  Gist count
+                # is inventory, not an unread/attention signal, so keep the
+                # sidebar icon clean once loading has finished.
+                badge = None
+                tooltip = f"{len(self.gists)} 个 Gist（点击快速打开）"
+            else:
+                text = "WinGists"
+                badge = None
+                tooltip = "点击快速打开"
         try:
             self.rpc.notify("winc/setStatus", {
                 "id": "wincgists",
@@ -2207,6 +3301,9 @@ class WincGistsApp:
     def on_click(self, node_id: str) -> None:
         self.notice = None
         self.notice_tone = "success"
+        if node_id.startswith("sync:"):
+            self._on_sync_click(node_id)
+            return
         if node_id == "nav:oauth_login":
             self.action_oauth_login()
             return
@@ -2241,6 +3338,26 @@ class WincGistsApp:
         if node_id.startswith("gist:"):
             self.open_gist(node_id[len("gist:"):])
             return
+        if node_id.startswith("treedetail:"):
+            gid = node_id[len("treedetail:"):]
+            if gid:
+                self.open_gist(gid)
+            return
+        if node_id.startswith("treefile:"):
+            payload = node_id[len("treefile:"):]
+            gid, _, raw_index = payload.rpartition(":")
+            try:
+                index = int(raw_index)
+            except ValueError:
+                return
+            if gid and index >= 0:
+                self.action_open_tree_file(gid, index)
+            return
+        if node_id.startswith("treeraw:"):
+            gid = node_id[len("treeraw:"):]
+            if gid:
+                self.action_pick_raw_url(gid)
+            return
         if node_id == "detail:back":
             self.view = "list"
             self.show_more = False
@@ -2253,7 +3370,7 @@ class WincGistsApp:
             return
         if node_id == "detail:refresh":
             if self.current_id:
-                self.open_gist(self.current_id)
+                self.open_gist(self.current_id, force=True)
             return
         if node_id == "detail:sync":
             self.action_sync_current()
@@ -2369,6 +3486,12 @@ class WincGistsApp:
         ]))
         if self.query:
             nodes.append(t(f"筛选：「{self.query}」", muted=True))
+        save_controls = self._save_control_nodes()
+        if save_controls:
+            nodes.extend(save_controls)
+            if self.last_opened:
+                nodes.append(t(f"当前文件：{self.last_opened[1]}", muted=True))
+        nodes.extend(self._sync_status_nodes())
 
         if self.loading:
             nodes.append(t("正在从 GitHub 加载 …"))
@@ -2390,6 +3513,7 @@ class WincGistsApp:
             nodes.append(t("没有匹配的 Gist。" if self.query else "还没有 Gist。点「新建 Gist」。"))
             return nodes
 
+        tree_items: list[dict] = []
         for g in shown:
             gid = str(g.get("id") or "")
             files = g.get("files") or {}
@@ -2397,17 +3521,131 @@ class WincGistsApp:
                 count = len(files)
             except TypeError:
                 count = 0
-            desc = str(g.get("description") or "(无描述)").strip() or "(无描述)"
-            visibility = "公开" if g.get("public") else "未列出"
-            date = str(g.get("updated_at") or "")[:10]
-            meta = f"{visibility} · {count} 个文件" + (f" · {date}" if date else "")
-            children = [t(desc), t(meta, muted=True)]
-            names = list(files.keys())[:3]
-            if names:
-                children.append(t("  ".join(names), muted=True))
-            nodes.append(card(children, click_id="gist:" + gid))
+            desc = " ".join(str(g.get("description") or "").split()) or "(无描述)"
+            date = _format_gist_relative_time(g.get("updated_at"))
+            parts = [f"{count} 个文件"]
+            if g.get("public"):
+                parts.insert(0, "公开")
+            if date:
+                parts.append(date)
+            children: list[dict] = []
+            for i, (name, gist_file) in enumerate(self._file_items_for(g)):
+                size = gist_file.get("size")
+                children.append({
+                    "id": f"treefile:{gid}:{i}",
+                    "text": name,
+                    "file": name,
+                    **({"detail": f"{size} B"} if isinstance(size, int) else {}),
+                })
+            children.append({
+                "id": f"treeraw:{gid}",
+                "text": "复制 RAW 链接…",
+                "detail": "选择文件",
+            })
+            children.append({
+                "id": f"treedetail:{gid}",
+                "text": "详情与操作",
+                "detail": "打开",
+            })
+            tree_items.append({
+                "id": f"treegist:{gid}",
+                "text": desc,
+                "detail": " · ".join(parts),
+                "items": children,
+                "expanded": False,
+            })
+        # Winc paints a top-level `tree` edge-to-edge across a docked page
+        # (`full = x == 0 && width == page width`), while every other node
+        # stays in the centered text column.  In a wide window that made the
+        # list jump to the far left.  Wrapping it in a flush box gives the
+        # tree the column's inner width, so it stays aligned with the header
+        # at every window size and keeps the normal hover pill inset.
+        nodes.append({
+            "type": "box",
+            "style": "flush",
+            "direction": "column",
+            "children": [{"type": "tree", "id": "gist-tree", "items": tree_items}],
+        })
         if len(self.gists) >= MAX_GISTS:
             nodes.append(t("仅加载了前 100 个 Gist（GitHub API 分页上限）。", muted=True))
+        return nodes
+
+    def _save_control_nodes(self) -> list[dict]:
+        """Quiet current-file hint; sync state and actions live below it."""
+        if not self.last_opened:
+            return []
+        gid, name = self.last_opened
+        if self.view == "detail" and self.current_id and gid != self.current_id:
+            return []
+        key = normalize_path(str(self.cache_path(gid, name)))
+        reason = self.readonly.get(key)
+        rec = self.sync_status(key)
+        state = rec.get("state") if rec else None
+        if reason and rec is None:
+            return [t(f"只读，未启用同步：{reason}。", tone="warning")]
+        if rec is None:
+            return [t(f"当前文件：{name} · 在编辑器按 Ctrl+S 保存会自动同步到 GitHub。",
+                      muted=True)]
+        # Once a record exists, _sync_status_nodes owns the persistent
+        # status line and any needed action button (retry/overwrite/etc.).
+        # Keeping a second manual-sync button here produced duplicates and
+        # left a primary "立即同步" visible even when everything was synced.
+        return []
+
+    def _sync_status_nodes(self, gid: str | None = None) -> list[dict]:
+        """Status line and action buttons for files with unfinished sync work."""
+        with self._sync_cond:
+            records = [dict(r) for r in self._sync_records.values()]
+        if gid is not None:
+            records = [r for r in records if r.get("gid") == gid]
+        elif self.last_opened:
+            current_key = normalize_path(str(self.cache_path(*self.last_opened)))
+            records = [
+                r for r in records
+                if r.get("key") == current_key
+                or r.get("state") in ("conflict", "error")
+            ]
+        if not records:
+            return []
+        order = {"conflict": 0, "error": 1, "blocked": 2, "syncing": 3,
+                 "pending": 4, "local": 5, "unsynced": 6, "synced": 7}
+        records.sort(key=lambda r: (order.get(r.get("state"), 9),
+                                    -float(r.get("at") or 0)))
+        nodes: list[dict] = []
+        for rec in records:
+            state = str(rec.get("state") or "")
+            label, tone = _sync_page_status(rec)
+            name = str(rec.get("name") or "")
+            message = str(rec.get("message") or "")
+            head = f"{name} · {label}"
+            clock = _status_clock(rec.get("at"))
+            if state not in ("pending", "syncing") and clock:
+                head += f" · {clock}"
+            # For finished states the label already names the outcome; for
+            # in-flight states the message is just longer boilerplate.  Only
+            # append the message when it adds real detail (errors, conflicts).
+            if state in ("synced", "pending", "syncing"):
+                message = ""
+            line = head + (f"：{message}" if message else "")
+            nodes.append(t(line, tone=tone))
+            sid = rec.get("sid")
+            if not isinstance(sid, int):
+                continue
+            if state == "conflict":
+                nodes.append(row([
+                    btn(f"sync:overwrite:{sid}", "覆盖远端", primary=True,
+                        tooltip="用本地缓存版本覆盖 GitHub 上的版本（远端的新修改会丢失）"),
+                    btn(f"sync:discard:{sid}", "放弃本地", compact=True,
+                        tooltip="丢弃本地修改，把本地缓存恢复为 GitHub 上的版本"),
+                    btn(f"sync:cancel:{sid}", "取消", compact=True,
+                        tooltip="保留本地修改，不覆盖远端；之后可点「重试同步」"),
+                ]))
+            elif state == "error":
+                nodes.append(btn(f"sync:retry:{sid}", "重试同步", compact=True,
+                                 tooltip="重新读取本地缓存并同步到 GitHub"))
+            elif state in ("local", "unsynced"):
+                nodes.append(btn(f"sync:retry:{sid}", "立即同步", compact=True,
+                                 tooltip="把已保存的本地缓存同步到 GitHub"))
         return nodes
 
     def build_detail_nodes(self) -> list[dict]:
@@ -2424,9 +3662,10 @@ class WincGistsApp:
 
         desc = str(g.get("description") or "(无描述)").strip() or "(无描述)"
         nodes.append(h(desc))
-        meta = ("公开" if g.get("public") else "未列出") + f" · {len(self._file_items())} 个文件"
-        if g.get("updated_at"):
-            meta += " · 更新于 " + str(g.get("updated_at"))[:19].replace("T", " ")
+        meta = ("公开" if g.get("public") else "Secret · 仅链接可访问") + f" · {len(self._file_items())} 个文件"
+        updated_label = _format_gist_time(g.get("updated_at"))
+        if updated_label:
+            meta += " · 更新于 " + updated_label
         nodes.append(t(meta, muted=True))
         html_url = g.get("html_url")
         if isinstance(html_url, str) and html_url:
@@ -2437,19 +3676,12 @@ class WincGistsApp:
             btn("detail:refresh", "刷新", compact=True),
             btn("detail:more", "收起更多" if self.show_more else "更多操作", compact=True),
         ]))
-        opened_key = normalize_path(str(self.cache_path(self.current_id or "", self.last_opened[1]))) \
-            if (self.current_id and self.last_opened and self.last_opened[0] == self.current_id) else ""
-        blocked_reason = self.readonly.get(opened_key) if opened_key else None
-        can_save = bool(opened_key) and not blocked_reason
-        if can_save:
-            nodes.append(btn(
-                "detail:sync", "保存当前编辑器", primary=True,
-                tooltip=f"把当前 Winc 编辑器全文写回：{self.last_opened[1]}",
-            ))
-        elif blocked_reason:
-            nodes.append(t(f"保存已禁用：{blocked_reason}。", tone="warning"))
+        save_controls = self._save_control_nodes()
+        if save_controls:
+            nodes.extend(save_controls)
         else:
-            nodes.append(t("点击文件卡片在 Winc 中打开；编辑后回到这里保存。", muted=True))
+            nodes.append(t("点击文件卡片在 Winc 中打开；在编辑器里按 Ctrl+S 保存会自动同步到 GitHub。", muted=True))
+        nodes.extend(self._sync_status_nodes(self.current_id))
         if self.loading:
             nodes.append(t("正在加载 Gist 详情 …"))
 
@@ -2507,7 +3739,12 @@ class WincGistsApp:
         except Exception as exc:  # make the UI show a problem rather than wedging
             traceback.print_exc(file=sys.stderr)
             nodes = [h(PLUGIN_NAME), t(f"页面渲染出错：{exc}", tone="error")]
-        self.rpc.notify("winc/render", {"page": PAGE_ID, "nodes": nodes})
+        # Ask Winc for its wide page column: this raises the host's cap from
+        # 720 to 1200 logical pixels, but Winc still centers that column
+        # (`page_column` in plugin_page.rs).  It fills the pane only while
+        # the pane is at most 1264px wide; true left alignment would need a
+        # host-side change, as the page protocol has no alignment option.
+        self.rpc.notify("winc/render", {"page": PAGE_ID, "nodes": nodes, "width": "wide"})
         self.update_status()
 
     # ---- main loop ------------------------------------------------------
@@ -2527,21 +3764,27 @@ class WincGistsApp:
             self._token = UNSET
             self._token_kind = None
             self._oauth_client = None
+            self._reset_sync(clear_records=True)
+            self._clear_detail_prefetch()
             self.update_status()
             return True
         if method == "winc/settingsChanged":
-            old = self.settings
+            old = self.settings if isinstance(self.settings, dict) else {}
             settings = params.get("settings")
             self.settings = settings if isinstance(settings, dict) else {}
-            self._token = UNSET
-            self._token_kind = None
-            self._oauth_client = None
-            if old != self.settings:
+            # Toggling autoSyncOnSave must not log the user out or drop the
+            # list; only credential / API-base changes invalidate state.
+            if any(old.get(k) != self.settings.get(k) for k in (TOKEN_KEY, API_BASE_KEY)):
+                self._token = UNSET
+                self._token_kind = None
+                self._oauth_client = None
+                self._clear_detail_prefetch()
                 with self._auth_lock:
                     flow = self._oauth_flow
                     if flow is not None:
                         flow["cancel"].set()
                         self._oauth_flow = None
+                self._reset_sync(clear_records=True)
                 # Credentials or API base may have changed: drop stale data.
                 self.loaded = False
                 self.gists = []
@@ -2574,9 +3817,19 @@ class WincGistsApp:
                 self.tabs.discard(tab)
             return True
         if method == "winc/click":
-            nid = params.get("id")
+            # Tree clicks carry both the tree node id and the clicked item id.
+            nid = params.get("item")
+            if not isinstance(nid, str):
+                nid = params.get("id")
             if isinstance(nid, str):
                 self.on_click(nid)
+            return True
+        if method == "winc/documentSaved":
+            # The host writes the editor buffer to the cache file on Ctrl+S
+            # and then notifies the owning plugin with the absolute path.
+            path = params.get("path")
+            if isinstance(path, str) and path:
+                self.on_document_saved(path)
             return True
         if method == "winc/statusClicked":
             self.action_quick_open()
@@ -2586,7 +3839,18 @@ class WincGistsApp:
             if isinstance(name, str):
                 self.on_action(name)
             return True
-        # winc/submit, winc/input, winc/change, winc/key and future host
+        if method == "winc/change":
+            # Expanding a Gist moves its detail request to the front of the
+            # background prefetch queue, so the first file click is instant
+            # even if the initial prefetch is still walking the list.
+            item = params.get("item")
+            if (params.get("property") == "expanded"
+                    and params.get("value") is True
+                    and isinstance(item, str)
+                    and item.startswith("treegist:")):
+                self._prioritize_detail(item[len("treegist:"):])
+            return True
+        # winc/submit, winc/input, winc/key and future host
         # notifications: acknowledged by simply ignoring them.
         return True
 
